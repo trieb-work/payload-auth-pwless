@@ -2,6 +2,7 @@ import type { PayloadRequest } from 'payload'
 
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 
+import { createMockPayload, makeRequest } from '../../tests/helpers/mockPayload'
 import { resolveOptions } from '../types'
 import { createMagicLinkEndpoints } from './magic-link'
 
@@ -118,8 +119,14 @@ describe('createMagicLinkEndpoints', () => {
       expect(body.success).toBe(true)
     })
 
-    it('auto-create: creates a new user when autoCreateUsers is enabled (default) and none exists', async () => {
-      const endpoints = createMagicLinkEndpoints(mockOptions)
+    it('auto-create: creates a new user when autoCreateUsers is enabled and none exists', async () => {
+      // Off by default since 0.3.0: self-registration is an explicit opt-in.
+      const endpoints = createMagicLinkEndpoints(
+        resolveOptions({
+          magicLink: { autoCreateUsers: true },
+          serverURL: 'http://localhost:3006',
+        }),
+      )
       const handler = endpoints[0].handler
 
       const mockCreate = vi.fn().mockResolvedValue({ id: 'new-user', email: 'newuser@example.com' })
@@ -207,130 +214,72 @@ describe('createMagicLinkEndpoints', () => {
       expect(body.error).toBe('Invalid or expired magic link')
     })
 
-    it('magic-link token is rejected on second use (one-time-use enforcement)', async () => {
-      const { signMagicLinkToken } = await import('../utilities/tokens')
+    describe('single use (hashed token record)', () => {
+      async function setup() {
+        const { payload, store } = createMockPayload()
+        store.users.push({ id: 'user-replay', email: 'replay@example.com', role: 'admin' })
 
-      const existingUser = {
-        id: 'user-replay',
-        applicationContext: null,
-        email: 'replay@example.com',
+        const sendEmail = vi.fn().mockResolvedValue(undefined)
+        ;(payload as unknown as { sendEmail: unknown }).sendEmail = sendEmail
+
+        const options = resolveOptions({
+          access: { allowAllExistingUsers: true },
+          serverURL: 'http://localhost:3006',
+        })
+        const [request, verify] = createMagicLinkEndpoints(options)
+
+        const asRequest = (body: unknown) =>
+          makeRequest({ body, headers: { 'x-forwarded-for': uniqueIp() }, payload })
+
+        await request.handler(asRequest({ email: 'replay@example.com' }))
+        await vi.waitFor(() => expect(sendEmail).toHaveBeenCalledTimes(1))
+
+        const html = String((sendEmail.mock.calls[0][0] as { html: string }).html)
+        const token = new URL(/href="([^"]+)"/.exec(html)![1]).searchParams.get('token')!
+
+        return { asRequest, store, token, verify: verify.handler }
       }
 
-      // Simulate the session DB: empty before first use, populated after.
-      const sessionsSlug = mockOptions.sessionsSlug // 'sessions'
-      const fakeSession = { id: 'session-1', magicLinkTokenId: 'some-jti' }
+      it('stores only a hash of the token and starts a native session on the first use', async () => {
+        const { asRequest, store, token, verify } = await setup()
 
-      const mockCreate = vi.fn().mockResolvedValue(fakeSession)
-      const mockUpdate = vi.fn().mockResolvedValue(existingUser)
+        expect(store['magic-link-tokens']).toHaveLength(1)
+        expect(JSON.stringify(store['magic-link-tokens'])).not.toContain(token)
 
-      // find() is called twice per verify invocation:
-      //   1. sessions collection  — JTI replay check
-      //   2. users collection     — look up the user by email
-      //
-      // First verify call:  sessions → empty (token not yet used), users → user
-      // Second verify call: sessions → fakeSession (token already used) → rejected
-      const mockFind = vi.fn().mockImplementation(({ collection }: { collection: string }) => {
-        if (collection === sessionsSlug) {
-          // After the first successful verify, the session exists in DB.
-          // We track call count on the sessions branch to toggle behaviour.
-          const sessionCallCount = mockFind.mock.calls.filter(
-            ([arg]: [{ collection: string }]) => arg.collection === sessionsSlug,
-          ).length
-          // On the very first sessions-find (call 1) return empty; thereafter return the used session.
-          return Promise.resolve({ docs: sessionCallCount > 1 ? [fakeSession] : [] })
-        }
-        // Users collection — always return the user.
-        return Promise.resolve({ docs: [existingUser] })
+        const response = await verify(asRequest({ token }))
+
+        expect(response.status).toBe(200)
+        expect(
+          response.headers.getSetCookie().some((cookie) => cookie.startsWith('payload-token=')),
+        ).toBe(true)
+        expect(store.users[0].sessions).toHaveLength(1)
       })
 
-      const makeVerifyReq = (token: string) =>
-        makeReq(
-          { token },
-          {
-            payload: {
-              create: mockCreate,
-              find: mockFind,
-              update: mockUpdate,
-            },
-          },
-        )
+      it('rejects the token on second use', async () => {
+        const { asRequest, token, verify } = await setup()
 
-      const endpoints = createMagicLinkEndpoints(mockOptions)
-      const verifyHandler = endpoints[1].handler
-
-      const token = await signMagicLinkToken({ email: 'replay@example.com' })
-
-      const firstResponse = await verifyHandler(makeVerifyReq(token))
-      expect(firstResponse.status).toBe(200)
-
-      // Second call with the same token must be rejected.
-      const secondResponse = await verifyHandler(makeVerifyReq(token))
-      expect(secondResponse.status).toBe(401)
-    })
-
-    it('parallel replay: only one of two concurrent verify requests for the same token succeeds', async () => {
-      const { signMagicLinkToken } = await import('../utilities/tokens')
-
-      const existingUser = {
-        id: 'user-parallel',
-        applicationContext: null,
-        email: 'parallel@example.com',
-      }
-      const sessionsSlug = mockOptions.sessionsSlug
-
-      // Both concurrent requests hit the JTI check at the same instant and
-      // both see an empty sessions collection — this is the race window.
-      // The DB unique constraint on magicLinkTokenId is the last line of
-      // defence: the second create() must throw a unique-violation error.
-      let createCallCount = 0
-      const mockCreate = vi.fn().mockImplementation(() => {
-        createCallCount++
-        if (createCallCount > 1) {
-          // Simulate the DB rejecting the duplicate magicLinkTokenId.
-          return Promise.reject(new Error('duplicate key: magicLinkTokenId'))
-        }
-        return Promise.resolve({ id: `session-${createCallCount}`, magicLinkTokenId: 'jti' })
+        expect((await verify(asRequest({ token }))).status).toBe(200)
+        expect((await verify(asRequest({ token }))).status).toBe(401)
       })
 
-      const mockUpdate = vi.fn().mockResolvedValue(existingUser)
+      it('rejects an expired token', async () => {
+        const { asRequest, store, token, verify } = await setup()
+        store['magic-link-tokens'][0].expiresAt = new Date(Date.now() - 1000).toISOString()
 
-      // Both requests observe an empty sessions collection (race window:
-      // neither has committed yet when both execute the JTI check).
-      const mockFind = vi.fn().mockImplementation(({ collection }: { collection: string }) => {
-        if (collection === sessionsSlug) {
-          return Promise.resolve({ docs: [] }) // always empty — simulates the race
-        }
-        return Promise.resolve({ docs: [existingUser] })
+        expect((await verify(asRequest({ token }))).status).toBe(401)
       })
 
-      const makeVerifyReq = (token: string) =>
-        makeReq(
-          { token },
-          {
-            payload: {
-              create: mockCreate,
-              find: mockFind,
-              update: mockUpdate,
-            },
-          },
-        )
+      it('lets only one of two concurrent verifications through', async () => {
+        const { asRequest, store, token, verify } = await setup()
 
-      const endpoints = createMagicLinkEndpoints(mockOptions)
-      const verifyHandler = endpoints[1].handler
+        const responses = await Promise.all([
+          verify(asRequest({ token })),
+          verify(asRequest({ token })),
+        ])
 
-      const token = await signMagicLinkToken({ email: 'parallel@example.com' })
-
-      // Fire both requests simultaneously — neither sees the other's session yet.
-      const [res1, res2] = await Promise.all([
-        verifyHandler(makeVerifyReq(token)),
-        verifyHandler(makeVerifyReq(token)),
-      ])
-
-      const statuses = [res1.status, res2.status].sort()
-
-      // Exactly one must succeed (200) and one must fail (401 or 500).
-      expect(statuses[0]).toBe(200)
-      expect(statuses[1]).toBeGreaterThanOrEqual(401)
+        expect(responses.map((response) => response.status).sort()).toEqual([200, 401])
+        expect(store.users[0].sessions).toHaveLength(1)
+      })
     })
   })
 })

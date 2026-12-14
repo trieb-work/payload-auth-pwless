@@ -1,7 +1,7 @@
-import { createHash, randomBytes, randomUUID } from 'crypto'
-import { type JWTPayload, jwtVerify, SignJWT } from 'jose'
+import { createHash, randomUUID } from 'crypto'
+import { jwtVerify, SignJWT } from 'jose'
 
-import { DEFAULT_ACCESS_TOKEN_LIFETIME, DEFAULT_MAGIC_LINK_VALIDITY } from '../types'
+import { DEFAULT_MAGIC_LINK_VALIDITY } from '../types'
 
 /**
  * Encodes the PAYLOAD_SECRET as a Uint8Array for use with jose.
@@ -16,48 +16,13 @@ function getSecret(): Uint8Array {
 }
 
 /**
- * Claims embedded in access tokens issued by this plugin.
- * Compatible with Payload's native JWT format (id, collection, email).
+ * SHA-256 hash of a token, hex encoded.
+ *
+ * Magic link tokens are stored hashed: a database read (backup, log, replica)
+ * must not hand out a working login link.
  */
-export interface AuthTokenClaims extends JWTPayload {
-  applicationContext?: string
-  collection: string
-  email: string
-  id: string
-}
-
-/**
- * Signs a new access token in Payload-compatible JWT format (HS256).
- * Used by the refresh/revalidate flow and custom login routes.
- */
-export async function signAccessToken(
-  claims: {
-    applicationContext?: string
-    collection?: string
-    email: string
-    id: string
-  },
-  lifetimeSeconds: number = DEFAULT_ACCESS_TOKEN_LIFETIME,
-): Promise<string> {
-  return new SignJWT({
-    id: claims.id,
-    applicationContext: claims.applicationContext,
-    collection: claims.collection ?? 'users',
-    email: claims.email,
-  })
-    .setProtectedHeader({ alg: 'HS256', typ: 'JWT' })
-    .setIssuedAt()
-    .setExpirationTime(`${lifetimeSeconds}s`)
-    .sign(getSecret())
-}
-
-/**
- * Verifies a Payload-compatible JWT and returns its claims.
- * Throws if the token is invalid, expired, or malformed.
- */
-export async function verifyAccessToken(token: string): Promise<AuthTokenClaims> {
-  const { payload } = await jwtVerify(token, getSecret())
-  return payload as AuthTokenClaims
+export function hashToken(token: string): string {
+  return createHash('sha256').update(token).digest('hex')
 }
 
 /**
@@ -173,27 +138,4 @@ export async function verifyOAuthState(token: string): Promise<OAuthStateClaims>
     provider: payload.provider as string,
     returnUrl: payload.returnUrl as string,
   }
-}
-
-/**
- * Generates a cryptographically secure random token (hex-encoded).
- * Used for refresh tokens.
- */
-export function generateSecureToken(): string {
-  return randomBytes(32).toString('hex')
-}
-
-/**
- * Generates a device fingerprint from the User-Agent only.
- *
- * NOTE: The client IP is deliberately NOT part of the fingerprint. IP
- * addresses change for many legitimate reasons (dual-stack IPv4/IPv6,
- * mobile ↔ Wi-Fi switching, CGNAT, VPNs, rotating load-balancer egress IPs),
- * which would cause false "device mismatch" logouts for the same browser.
- * The high-entropy refresh token remains the actual security boundary; the
- * User-Agent fingerprint is only a weak secondary signal that detects the
- * refresh token being replayed from a clearly different client.
- */
-export function generateDeviceFingerprint(userAgent: string): string {
-  return createHash('sha256').update(userAgent).digest('hex')
 }

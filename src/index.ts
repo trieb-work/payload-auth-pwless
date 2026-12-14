@@ -1,8 +1,9 @@
 /**
  * @trieb.work/payload-auth-pwless — Passwordless authentication for Payload CMS.
  *
- * WebAuthn/passkeys · magic link email login · OAuth (Google, Facebook) ·
- * refresh-token sessions in HttpOnly cookies.
+ * WebAuthn/passkeys · magic link email login · optional OAuth (Google,
+ * Facebook) · Payload-native JWT sessions with an HttpOnly cookie ·
+ * German/English admin UI and emails.
  *
  * @example
  * ```ts
@@ -12,7 +13,9 @@
  *   plugins: [
  *     authPlugin({
  *       serverURL: process.env.NEXT_PUBLIC_SERVER_URL,
+ *       rpID: 'example.com',
  *       rpName: 'My App',
+ *       access: { allowedRoles: ['admin', 'editor'] },
  *     }),
  *   ],
  * })
@@ -20,32 +23,43 @@
  */
 export { buildAuthRateLimitsCollection } from './collections/AuthRateLimits'
 export { buildMagicLinkTokensCollection } from './collections/MagicLinkTokens'
-export { buildSessionsCollection } from './collections/Sessions'
 export { buildWebAuthnChallengesCollection } from './collections/WebAuthnChallenges'
 export { buildWebAuthnCredentialsCollection } from './collections/WebAuthnCredentials'
 export { pluginTranslations, pluginTranslationsFor, resolveLanguage } from './i18n/translations'
 export { authPlugin } from './plugin'
 export {
-  AUTH_STRATEGY_NAME,
+  CHALLENGE_COOKIE_NAME,
+  challengeCookiePath,
   DEFAULT_ACCESS_TOKEN_LIFETIME,
   DEFAULT_CHALLENGE_TTL_SECONDS,
   DEFAULT_CHALLENGES_COLLECTION_SLUG,
+  DEFAULT_CLIENT_IP_HEADERS,
+  DEFAULT_MAGIC_LINK_MIN_RESPONSE_MS,
   DEFAULT_MAGIC_LINK_TOKENS_COLLECTION_SLUG,
   DEFAULT_MAGIC_LINK_VALIDITY,
+  DEFAULT_MAX_PASSKEYS_PER_USER,
   DEFAULT_RATE_LIMITS,
   DEFAULT_RATE_LIMITS_COLLECTION_SLUG,
-  DEFAULT_SESSION_LIFETIME,
-  DEFAULT_SESSIONS_COLLECTION_SLUG,
+  DEFAULT_REGISTRATION_SESSION_MAX_AGE_SECONDS,
+  DEFAULT_ROLE_FIELDS,
   DEFAULT_USERS_COLLECTION_SLUG,
   DEFAULT_WEBAUTHN_COLLECTION_SLUG,
+  normalizeOrigin,
+  normalizeOrigins,
   resolveOptions,
 } from './types'
 export type {
   AccessCheckArgs,
   AccessConfig,
   AccessMethod,
+  AccountLockoutConfig,
   AgentLoginConfig,
   ApplicationContextConfig,
+  EmailBrandingConfig,
+  EmailMessageKey,
+  EmailMessageOverrides,
+  EmailMessageTranslateArgs,
+  EmailTemplateName,
   MagicLinkAllowUserArgs,
   MagicLinkConfig,
   MagicLinkEmailArgs,
@@ -54,12 +68,12 @@ export type {
   OAuthProviderCredentials,
   PasswordLoginConfig,
   PayloadAuthPluginConfig,
+  PluginLanguage,
   RateLimitConfig,
   RateLimitRule,
   ResolvedAuthPluginOptions,
   ResolvedTokenConfig,
   RoleResolver,
-  SessionCleanupConfig,
   SocialAccount,
   TokenConfig,
   WebAuthnConfig,
@@ -81,19 +95,4 @@ export {
   revokeAllPayloadSessions,
   revokePayloadSession,
 } from './utilities/nativeSession'
-export {
-  buildAuthCookieHeader,
-  buildClearCookieHeader,
-  cleanupExpiredSessions,
-  createSession,
-  invalidateAllUserSessions,
-  invalidateSession,
-} from './utilities/session'
-export {
-  generateDeviceFingerprint,
-  generateSecureToken,
-  signAccessToken,
-  signMagicLinkToken,
-  verifyAccessToken,
-  verifyMagicLinkToken,
-} from './utilities/tokens'
+export { generateUnusablePassword } from './utilities/passwords'

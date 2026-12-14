@@ -11,10 +11,11 @@ import {
 import { AuthErrors } from '../utilities/errorResponses'
 import { getClientIp } from '../utilities/getClientIp'
 import { asLoosePayload } from '../utilities/loosePayload'
+import { issuePayloadSession } from '../utilities/nativeSession'
+import { generateUnusablePassword } from '../utilities/passwords'
 import { magicLinkRateLimit } from '../utilities/rateLimit'
 import { getLoginPath, getRequestOrigin } from '../utilities/requestOrigin'
-import { buildAuthCookieHeader, createSession } from '../utilities/session'
-import { signMagicLinkToken, verifyMagicLinkToken } from '../utilities/tokens'
+import { hashToken, signMagicLinkToken, verifyMagicLinkToken } from '../utilities/tokens'
 import { validateMagicLinkRequest } from '../utilities/validation'
 
 /**
@@ -104,7 +105,12 @@ export function createMagicLinkEndpoints(options: ResolvedAuthPluginOptions): En
 
             // Auto-create user (passwordless registration)
             payload.logger.info({ email }, 'Creating new user via magic link request')
-            const data: Record<string, unknown> = { email }
+            const data: Record<string, unknown> = {
+              email,
+              // Payload requires a password while its local strategy is enabled;
+              // this one is random and never disclosed.
+              password: generateUnusablePassword(),
+            }
             const context = applicationContext || options.defaultContext
             if (contextNames.length > 0 && context) {
               data.applicationContext = context
@@ -123,6 +129,23 @@ export function createMagicLinkEndpoints(options: ResolvedAuthPluginOptions): En
             },
             options.tokens.magicLinkValidity,
           )
+
+          // The link is single use. The old flag lived on the session document,
+          // which no longer exists, so the hashed token is stored here and
+          // consumed atomically on verification.
+          await asLoosePayload(payload).create({
+            collection: options.magicLinkTokensSlug,
+            data: {
+              ...(applicationContext ? { applicationContext } : {}),
+              email: user.email as string,
+              expiresAt: new Date(
+                Date.now() + options.tokens.magicLinkValidity * 1000,
+              ).toISOString(),
+              tokenHash: hashToken(token),
+              user: String(user.id),
+            },
+            req,
+          })
 
           // Build magic link URL from the actual request origin
           const origin = getRequestOrigin(req, options.serverURL)
@@ -188,15 +211,23 @@ export function createMagicLinkEndpoints(options: ResolvedAuthPluginOptions): En
           // Verify magic link token
           const claims = await verifyMagicLinkToken(token)
 
-          // One-time-use enforcement: reject if a session was already created
-          // for this token's JTI (i.e. the token has already been used).
-          const usedCheck = await asLoosePayload(payload).find({
-            collection: options.sessionsSlug,
-            depth: 0,
-            limit: 1,
-            where: { magicLinkTokenId: { equals: claims.jti } },
+          // Atomic, single-use consumption: the conditional update only matches
+          // a hashed token that is unconsumed and unexpired, so a replay or two
+          // parallel clicks cannot both start a session.
+          const consumed = await payload.db.updateOne({
+            collection: options.magicLinkTokensSlug as never,
+            data: { consumedAt: new Date().toISOString() },
+            req,
+            where: {
+              and: [
+                { tokenHash: { equals: hashToken(token) } },
+                { consumedAt: { exists: false } },
+                { expiresAt: { greater_than: new Date().toISOString() } },
+              ],
+            } as never,
           })
-          if (usedCheck.docs[0]) {
+
+          if (!consumed) {
             payload.logger.warn(
               { jti: claims.jti },
               'Magic link replay attempt rejected - token already used',
@@ -221,40 +252,15 @@ export function createMagicLinkEndpoints(options: ResolvedAuthPluginOptions): En
             return Response.json({ error: 'User not found' }, { status: 404 })
           }
 
-          // Create session
-          const session = await createSession({
-            clientIp: getClientIp(req),
-            magicLinkTokenId: claims.jti,
+          // Native Payload session. The beforeLogin access guard runs inside.
+          const session = await issuePayloadSession({
+            loginMethod: 'magic-link-verify',
             payload,
-            sessionsSlug: options.sessionsSlug,
-            tokenConfig: options.tokens,
-            user: {
-              id: String(user.id),
-              applicationContext: user.applicationContext as null | string | undefined,
-              email: user.email as string,
-            },
-            userAgent: req.headers?.get?.('user-agent') || undefined,
+            req,
+            respectLockout: options.accountLockout.blockPasswordlessLogins,
+            userId: String(user.id),
             usersSlug: options.usersSlug,
           })
-
-          // Update last login — non-critical, do not await so a transient
-          // WriteConflict cannot cause a 401 for an already-successful login.
-          void asLoosePayload(payload)
-            .update({
-              id: String(user.id),
-              collection: options.usersSlug,
-              context: { skipHooks: true },
-              data: {
-                lastLoginAt: new Date().toISOString(),
-                lastLoginIp: getClientIp(req),
-              },
-            })
-            .catch((updateErr: unknown) => {
-              payload.logger.warn(
-                { err: updateErr, userId: user.id },
-                'Failed to update lastLoginAt (non-critical)',
-              )
-            })
 
           const needsOnboarding =
             options.enableOnboarding &&
@@ -271,24 +277,7 @@ export function createMagicLinkEndpoints(options: ResolvedAuthPluginOptions): En
           )
 
           const headers = new Headers({ 'Content-Type': 'application/json' })
-          headers.append(
-            'Set-Cookie',
-            buildAuthCookieHeader(
-              'payload-token',
-              session.accessToken,
-              options.tokens.accessTokenLifetime,
-              options.cookieSecure,
-            ),
-          )
-          headers.append(
-            'Set-Cookie',
-            buildAuthCookieHeader(
-              'refresh-token',
-              session.refreshToken,
-              Math.floor((session.expiresAt.getTime() - Date.now()) / 1000),
-              options.cookieSecure,
-            ),
-          )
+          headers.append('Set-Cookie', session.cookie)
 
           return new Response(
             JSON.stringify({

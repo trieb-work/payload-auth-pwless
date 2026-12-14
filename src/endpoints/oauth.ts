@@ -2,10 +2,10 @@ import type { Endpoint, PayloadRequest } from 'payload'
 
 import type { ResolvedAuthPluginOptions } from '../types'
 
-import { getClientIp } from '../utilities/getClientIp'
 import { asLoosePayload } from '../utilities/loosePayload'
+import { issuePayloadSession } from '../utilities/nativeSession'
+import { generateUnusablePassword } from '../utilities/passwords'
 import { getOnboardingPath, getRequestOrigin, isSafeRedirectPath } from '../utilities/requestOrigin'
-import { buildAuthCookieHeader, createSession } from '../utilities/session'
 import { signOAuthState, verifyOAuthState } from '../utilities/tokens'
 
 /**
@@ -282,6 +282,9 @@ export function createOAuthEndpoints(options: ResolvedAuthPluginOptions): Endpoi
               // Create new user
               const data: Record<string, unknown> = {
                 email: profile.email,
+                // Payload requires a password while its local strategy is
+                // enabled; this one is random and never disclosed.
+                password: generateUnusablePassword(),
                 socialAccounts: [
                   { email: profile.email, provider, providerId: profile.providerId },
                 ],
@@ -300,30 +303,15 @@ export function createOAuthEndpoints(options: ResolvedAuthPluginOptions): Endpoi
             }
           }
 
-          // Create session
-          const session = await createSession({
-            clientIp: getClientIp(req),
+          // Native Payload session. The beforeLogin access guard runs inside, and
+          // the afterLogin hook records the last login.
+          const session = await issuePayloadSession({
+            loginMethod: 'oauth',
             payload,
-            sessionsSlug: options.sessionsSlug,
-            tokenConfig: options.tokens,
-            user: {
-              id: String(user.id),
-              applicationContext: user.applicationContext as null | string | undefined,
-              email: user.email as string,
-            },
-            userAgent: req.headers?.get?.('user-agent') || undefined,
+            req,
+            respectLockout: options.accountLockout.blockPasswordlessLogins,
+            userId: String(user.id),
             usersSlug: options.usersSlug,
-          })
-
-          // Update last login
-          await asLoosePayload(payload).update({
-            id: String(user.id),
-            collection: options.usersSlug,
-            context: { skipHooks: true },
-            data: {
-              lastLoginAt: new Date().toISOString(),
-              lastLoginIp: getClientIp(req),
-            },
           })
 
           // Redirect with cookies.
@@ -343,24 +331,7 @@ export function createOAuthEndpoints(options: ResolvedAuthPluginOptions): Endpoi
             : stateData.returnUrl || options.adminRoute
           const headers = new Headers()
           headers.set('Location', `${origin}${redirectUrl}`)
-          headers.append(
-            'Set-Cookie',
-            buildAuthCookieHeader(
-              'payload-token',
-              session.accessToken,
-              options.tokens.accessTokenLifetime,
-              options.cookieSecure,
-            ),
-          )
-          headers.append(
-            'Set-Cookie',
-            buildAuthCookieHeader(
-              'refresh-token',
-              session.refreshToken,
-              Math.floor((session.expiresAt.getTime() - Date.now()) / 1000),
-              options.cookieSecure,
-            ),
-          )
+          headers.append('Set-Cookie', session.cookie)
 
           return new Response(null, { headers, status: 302 })
         } catch (error) {
