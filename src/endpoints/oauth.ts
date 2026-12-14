@@ -1,12 +1,62 @@
 import type { Endpoint, PayloadRequest } from 'payload'
 
-import type { ResolvedAuthPluginOptions } from '../types'
+import { createHash, randomBytes, timingSafeEqual } from 'crypto'
 
+import type { MagicLinkAllowUserArgs, ResolvedAuthPluginOptions } from '../types'
+
+import { evaluateAccess } from '../utilities/access'
+import { authJson, getRequestCookie } from '../utilities/cookies'
 import { getClientIp } from '../utilities/getClientIp'
 import { asLoosePayload } from '../utilities/loosePayload'
-import { getOnboardingPath, getRequestOrigin, isSafeRedirectPath } from '../utilities/requestOrigin'
-import { buildAuthCookieHeader, createSession } from '../utilities/session'
-import { signOAuthState, verifyOAuthState } from '../utilities/tokens'
+import { issuePayloadSession } from '../utilities/nativeSession'
+import { generateUnusablePassword } from '../utilities/passwords'
+import {
+  getOnboardingPath,
+  isSafeRedirectPath,
+  resolveTrustedOrigin,
+} from '../utilities/requestOrigin'
+import { generateOAuthNonce, signOAuthState, verifyOAuthState } from '../utilities/tokens'
+
+/** Cookie that binds an OAuth `state` to the browser that started the flow. */
+const OAUTH_STATE_COOKIE = 'payload-auth-oauth-state'
+
+/** OAuth `state` values are valid for 10 minutes. */
+const OAUTH_STATE_TTL_SECONDS = 600
+
+function buildStateCookie(value: string, options: ResolvedAuthPluginOptions): string {
+  const secure = options.cookieSecure ? 'Secure; ' : ''
+  return `${OAUTH_STATE_COOKIE}=${value}; HttpOnly; ${secure}SameSite=Lax; Path=/api/auth/oauth; Max-Age=${OAUTH_STATE_TTL_SECONDS}`
+}
+
+function buildExpiredStateCookie(options: ResolvedAuthPluginOptions): string {
+  const secure = options.cookieSecure ? 'Secure; ' : ''
+  return `${OAUTH_STATE_COOKIE}=; HttpOnly; ${secure}SameSite=Lax; Path=/api/auth/oauth; Max-Age=0`
+}
+
+/**
+ * Constant-time comparison for the OAuth nonce.
+ */
+function noncesMatch(provided: null | string | undefined, expected: null | string): boolean {
+  if (!provided || !expected || provided.length !== expected.length) {
+    return false
+  }
+
+  try {
+    return timingSafeEqual(Buffer.from(provided), Buffer.from(expected))
+  } catch {
+    return false
+  }
+}
+
+function redirectResponse(location: string, cookies: string[] = []): Response {
+  const headers = new Headers({ 'Cache-Control': 'no-store', Location: location })
+
+  for (const cookie of cookies) {
+    headers.append('Set-Cookie', cookie)
+  }
+
+  return new Response(null, { headers, status: 302 })
+}
 
 /**
  * OAuth provider configuration.
@@ -16,6 +66,8 @@ interface OAuthProviderConfig {
   clientId: string
   clientSecret: string
   scopes: string[]
+  /** Whether the provider returns a verifiable `email_verified` claim. */
+  supportsPKCE: boolean
   tokenUrl: string
   userInfoUrl: string
 }
@@ -41,6 +93,7 @@ function getProviderConfig(
         clientId,
         clientSecret,
         scopes: ['email', 'public_profile'],
+        supportsPKCE: false,
         tokenUrl: 'https://graph.facebook.com/v19.0/oauth/access_token',
         userInfoUrl: 'https://graph.facebook.com/v19.0/me?fields=id,name,email',
       }
@@ -62,6 +115,7 @@ function getProviderConfig(
           'https://www.googleapis.com/auth/userinfo.profile',
           'openid',
         ],
+        supportsPKCE: true,
         tokenUrl: 'https://oauth2.googleapis.com/token',
         userInfoUrl: 'https://www.googleapis.com/oauth2/v3/userinfo',
       }
@@ -73,13 +127,17 @@ function getProviderConfig(
 
 interface OAuthProfile {
   email: string
+  /**
+   * Whether the provider *verified* the address. Only a verified address may be
+   * used to link a social identity to an existing account.
+   */
   emailVerified: boolean
   name?: string
   providerId: string
 }
 
 /**
- * Fetches user profile from OAuth provider using access token.
+ * Fetches the user profile from the OAuth provider.
  */
 async function fetchOAuthProfile(
   provider: string,
@@ -99,9 +157,12 @@ async function fetchOAuthProfile(
   switch (provider) {
     case 'facebook':
       return {
-        name: data.name,
         email: data.email,
-        emailVerified: true, // Facebook emails are verified
+        // Facebook does NOT return an `email_verified` claim. v0.2.0 assumed
+        // `true` here, which allowed taking over an existing account by
+        // registering the victim's address with a Facebook profile.
+        name: data.name,
+        emailVerified: false,
         providerId: data.id,
       }
     case 'google':
@@ -116,13 +177,39 @@ async function fetchOAuthProfile(
   }
 }
 
+/** PKCE: random `code_verifier` and its S256 challenge. */
+function createPkcePair(): { challenge: string; verifier: string } {
+  const verifier = randomBytes(32).toString('base64url')
+  const challenge = createHash('sha256').update(verifier).digest('base64url')
+  return { challenge, verifier }
+}
+
 /**
  * Creates the OAuth endpoints:
- * - GET  /api/auth/oauth/:provider            — redirects to provider
- * - GET  /api/auth/oauth/:provider/callback   — handles callback
+ * - GET /api/auth/oauth/:provider           — redirects to the provider
+ * - GET /api/auth/oauth/:provider/callback  — handles the callback
+ *
+ * Hardening over v0.2.0:
+ * - PKCE (`S256`) where the provider supports it, and the `code_verifier`
+ *   travels inside the signed `state` JWT, so a stolen code cannot be redeemed
+ *   by a third party.
+ * - All URLs are built from the trusted origin (allowlist), never from the
+ *   request's `Host` header.
+ * - No account is created unless `oauth.autoCreateUsers` is explicitly enabled,
+ *   and `access.allowedRoles`/`allowedDomains` plus an optional `allowUser`
+ *   guard decide whether an existing account may sign in this way.
+ * - An unverified provider email never links to an existing account; it can
+ *   only ever match an account that is already linked to that provider
+ *   identity.
  */
 export function createOAuthEndpoints(options: ResolvedAuthPluginOptions): Endpoint[] {
   const contextNames = Object.keys(options.contexts)
+
+  function failureRedirect(req: PayloadRequest, error: string): Response {
+    return redirectResponse(`${resolveTrustedOrigin(req, options)}/login?error=${error}`, [
+      buildExpiredStateCookie(options),
+    ])
+  }
 
   return [
     // === OAuth Initiate ===
@@ -130,36 +217,57 @@ export function createOAuthEndpoints(options: ResolvedAuthPluginOptions): Endpoi
       handler: async (req: PayloadRequest) => {
         const provider = (req.routeParams as { provider?: string })?.provider
         if (!provider) {
-          return Response.json({ error: 'Provider is required' }, { status: 400 })
+          return authJson({ error: 'Provider is required' }, { status: 400 })
         }
 
         const config = getProviderConfig(provider, options)
         if (!config) {
-          return Response.json({ error: `Provider ${provider} not configured` }, { status: 404 })
+          return authJson({ error: `Provider ${provider} not configured` }, { status: 404 })
         }
 
-        // Get application context from query params
-        const origin = getRequestOrigin(req, options.serverURL)
+        const origin = resolveTrustedOrigin(req, options)
         const url = new URL(req.url || '', origin)
         const appContext = url.searchParams.get('context') || options.defaultContext || ''
-        // Default post-login target: the Payload admin route
         const requestedReturnUrl = url.searchParams.get('returnUrl') || options.adminRoute
         const returnUrl =
           isSafeRedirectPath(requestedReturnUrl) ? requestedReturnUrl : options.adminRoute
 
-        const state = await signOAuthState({ appContext, provider, returnUrl })
+        const pkce = config.supportsPKCE ? createPkcePair() : undefined
+
+        // The nonce ties the state to this browser: without it, an attacker can
+        // hand a victim the callback URL of the attacker's own account and sign
+        // the victim into it (login CSRF).
+        const nonce = generateOAuthNonce()
+
+        const state = await signOAuthState(
+          {
+            appContext,
+            codeVerifier: pkce?.verifier,
+            nonce,
+            provider,
+            returnUrl,
+          },
+          req.payload.secret,
+        )
 
         const params = new URLSearchParams({
-          access_type: 'offline',
           client_id: config.clientId,
-          prompt: 'consent',
           redirect_uri: `${origin}/api/auth/oauth/${provider}/callback`,
           response_type: 'code',
           scope: config.scopes.join(' '),
           state,
         })
 
-        return Response.redirect(`${config.authorizationUrl}?${params.toString()}`)
+        if (pkce) {
+          params.set('code_challenge', pkce.challenge)
+          params.set('code_challenge_method', 'S256')
+        }
+
+        // Built by hand instead of `Response.redirect` because a constructed
+        // redirect has immutable headers and could not carry the nonce cookie.
+        return redirectResponse(`${config.authorizationUrl}?${params.toString()}`, [
+          buildStateCookie(nonce, options),
+        ])
       },
       method: 'get',
       path: '/auth/oauth/:provider',
@@ -171,15 +279,15 @@ export function createOAuthEndpoints(options: ResolvedAuthPluginOptions): Endpoi
         const { payload } = req
         const provider = (req.routeParams as { provider?: string })?.provider
         if (!provider) {
-          return Response.json({ error: 'Provider is required' }, { status: 400 })
+          return authJson({ error: 'Provider is required' }, { status: 400 })
         }
 
         const config = getProviderConfig(provider, options)
         if (!config) {
-          return Response.json({ error: `Provider ${provider} not configured` }, { status: 404 })
+          return authJson({ error: `Provider ${provider} not configured` }, { status: 404 })
         }
 
-        const origin = getRequestOrigin(req, options.serverURL)
+        const origin = resolveTrustedOrigin(req, options)
         const url = new URL(req.url || '', origin)
         const code = url.searchParams.get('code')
         const state = url.searchParams.get('state')
@@ -187,37 +295,63 @@ export function createOAuthEndpoints(options: ResolvedAuthPluginOptions): Endpoi
 
         if (error) {
           payload.logger.warn({ error, provider }, 'OAuth error from provider')
-          return Response.redirect(`${origin}/login?error=oauth_failed`)
+          return failureRedirect(req, 'oauth_failed')
         }
 
         if (!code || !state) {
-          return Response.redirect(`${origin}/login?error=missing_params`)
+          return failureRedirect(req, 'missing_params')
         }
 
-        let stateData: { appContext?: string; provider: string; returnUrl: string }
+        let stateData: {
+          appContext?: string
+          codeVerifier?: string
+          nonce?: string
+          provider: string
+          returnUrl: string
+        }
         try {
-          const parsed = await verifyOAuthState(state)
+          const parsed = await verifyOAuthState(state, payload.secret)
+
+          if (parsed.provider !== provider) {
+            return failureRedirect(req, 'invalid_state')
+          }
+
+          // The state must belong to this browser.
+          if (!noncesMatch(getRequestCookie(req, OAUTH_STATE_COOKIE), parsed.nonce ?? null)) {
+            payload.logger.warn(
+              { provider },
+              'OAuth callback rejected: state is not bound to this browser',
+            )
+            return failureRedirect(req, 'invalid_state')
+          }
+
           const ctx =
             contextNames.includes(parsed.appContext ?? '') ?
               parsed.appContext
             : options.defaultContext
           const returnUrl =
             isSafeRedirectPath(parsed.returnUrl) ? parsed.returnUrl : options.adminRoute
+
           stateData = { ...parsed, appContext: ctx, returnUrl }
         } catch {
-          return Response.redirect(`${origin}/login?error=invalid_state`)
+          return failureRedirect(req, 'invalid_state')
         }
 
         try {
-          // Exchange code for tokens
+          const tokenBody = new URLSearchParams({
+            client_id: config.clientId,
+            client_secret: config.clientSecret,
+            code,
+            grant_type: 'authorization_code',
+            redirect_uri: `${origin}/api/auth/oauth/${provider}/callback`,
+          })
+
+          if (config.supportsPKCE && stateData.codeVerifier) {
+            tokenBody.set('code_verifier', stateData.codeVerifier)
+          }
+
           const tokenResponse = await fetch(config.tokenUrl, {
-            body: new URLSearchParams({
-              client_id: config.clientId,
-              client_secret: config.clientSecret,
-              code,
-              grant_type: 'authorization_code',
-              redirect_uri: `${origin}/api/auth/oauth/${provider}/callback`,
-            }),
+            body: tokenBody,
             headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
             method: 'POST',
           })
@@ -229,16 +363,21 @@ export function createOAuthEndpoints(options: ResolvedAuthPluginOptions): Endpoi
           const tokenData = await tokenResponse.json()
           const accessToken = tokenData.access_token
 
-          // Fetch user profile
-          const profile = await fetchOAuthProfile(provider, accessToken, config)
-
-          // Security: only allow verified emails
-          if (!profile.emailVerified) {
-            payload.logger.warn({ provider }, 'OAuth login with unverified email rejected')
-            return Response.redirect(`${origin}/login?error=email_unverified`)
+          if (typeof accessToken !== 'string' || !accessToken) {
+            throw new Error('Token exchange returned no access token')
           }
 
-          // Find user: first by socialAccounts (provider+providerId), then by email
+          const profile = await fetchOAuthProfile(provider, accessToken, config)
+
+          if (typeof profile.email !== 'string' || !profile.email) {
+            payload.logger.warn({ provider }, 'OAuth profile without email rejected')
+            return failureRedirect(req, 'email_missing')
+          }
+
+          const normalizedEmail = profile.email.toLowerCase().trim()
+
+          // Match an already linked social identity first. This is the only
+          // match that is safe for an unverified email.
           const bySocial = await asLoosePayload(payload).find({
             collection: options.usersSlug,
             depth: 1,
@@ -251,18 +390,17 @@ export function createOAuthEndpoints(options: ResolvedAuthPluginOptions): Endpoi
 
           let user = bySocial.docs[0]
 
-          if (!user) {
+          if (!user && profile.emailVerified) {
             const byEmail = await asLoosePayload(payload).find({
               collection: options.usersSlug,
               depth: 1,
               limit: 1,
-              where: { email: { equals: profile.email } },
+              where: { email: { equals: normalizedEmail } },
             })
 
             user = byEmail.docs[0]
 
             if (user) {
-              // Link social account to existing user
               const existingAccounts = (user.socialAccounts as Array<Record<string, unknown>>) || []
               await asLoosePayload(payload).update({
                 id: String(user.id),
@@ -270,7 +408,7 @@ export function createOAuthEndpoints(options: ResolvedAuthPluginOptions): Endpoi
                 data: {
                   socialAccounts: [
                     ...existingAccounts,
-                    { email: profile.email, provider, providerId: profile.providerId },
+                    { email: normalizedEmail, provider, providerId: profile.providerId },
                   ],
                 },
               })
@@ -278,95 +416,156 @@ export function createOAuthEndpoints(options: ResolvedAuthPluginOptions): Endpoi
                 { provider, userId: String(user.id) },
                 'Social account linked to existing user',
               )
-            } else {
-              // Create new user
-              const data: Record<string, unknown> = {
-                email: profile.email,
-                socialAccounts: [
-                  { email: profile.email, provider, providerId: profile.providerId },
-                ],
-              }
-              if (contextNames.length > 0 && stateData.appContext) {
-                data.applicationContext = stateData.appContext
-              }
-              user = await asLoosePayload(payload).create({
-                collection: options.usersSlug,
-                data,
-              })
-              payload.logger.info(
-                { provider, userId: String(user.id) },
-                'New user created via OAuth',
+            }
+          } else if (!user && !profile.emailVerified) {
+            payload.logger.warn(
+              { email: normalizedEmail, provider },
+              'OAuth login with unverified email cannot be linked to an existing account',
+            )
+          }
+
+          if (!user) {
+            // Creating an account needs a *verified* address. Facebook does not
+            // return `email_verified` at all, so a Facebook signup can never
+            // create an account by itself; it can still log in to an account
+            // that is already linked to that provider identity.
+            if (!profile.emailVerified) {
+              payload.logger.warn(
+                { email: normalizedEmail, provider },
+                'OAuth auto-create rejected: provider email is not verified',
               )
+              return failureRedirect(req, 'email_unverified')
+            }
+
+            if (!options.oauth.autoCreateUsers) {
+              payload.logger.warn(
+                { email: normalizedEmail, provider },
+                'OAuth login for unknown user rejected (autoCreateUsers disabled)',
+              )
+              return failureRedirect(req, 'not_allowed')
+            }
+
+            // Access rules run *before* the account is created: a domain
+            // allowlist or an `isAllowed` callback must be able to refuse an
+            // address without leaving a provisioned account behind.
+            const prospective = await evaluateAccess({
+              context: stateData.appContext,
+              email: normalizedEmail,
+              method: 'oauth',
+              options,
+              payload,
+              req,
+              user: { email: normalizedEmail },
+            })
+
+            if (!prospective.allowed) {
+              payload.logger.warn(
+                { email: normalizedEmail, provider, reason: prospective.reason },
+                'OAuth account creation denied by access rules',
+              )
+              return failureRedirect(req, 'not_allowed')
+            }
+
+            const data: Record<string, unknown> = {
+              email: normalizedEmail,
+              password: generateUnusablePassword(),
+              socialAccounts: [
+                { email: normalizedEmail, provider, providerId: profile.providerId },
+              ],
+            }
+
+            if (contextNames.length > 0 && stateData.appContext) {
+              data.applicationContext = stateData.appContext
+            }
+
+            user = await asLoosePayload(payload).create({
+              collection: options.usersSlug,
+              data,
+            })
+
+            payload.logger.info({ provider, userId: String(user.id) }, 'New user created via OAuth')
+          }
+
+          // Access rules apply to OAuth logins as well.
+          const decision = await evaluateAccess({
+            context: stateData.appContext,
+            email: normalizedEmail,
+            method: 'oauth',
+            options,
+            payload,
+            req,
+            user: user as unknown as Record<string, unknown>,
+          })
+
+          if (!decision.allowed) {
+            payload.logger.warn(
+              { provider, reason: decision.reason, userId: String(user.id) },
+              'OAuth login denied by access rules',
+            )
+            return failureRedirect(req, 'not_allowed')
+          }
+
+          if (options.oauth.allowUser) {
+            const allowed = await options.oauth.allowUser({
+              context: stateData.appContext,
+              email: normalizedEmail,
+              payload,
+              req,
+              user: user as unknown as Record<string, unknown>,
+            } satisfies MagicLinkAllowUserArgs)
+
+            if (!allowed) {
+              payload.logger.warn({ provider }, 'OAuth login denied by allowUser guard')
+              return failureRedirect(req, 'not_allowed')
             }
           }
 
-          // Create session
-          const session = await createSession({
-            clientIp: getClientIp(req),
+          const session = await issuePayloadSession({
+            loginMethod: 'oauth',
             payload,
-            sessionsSlug: options.sessionsSlug,
-            tokenConfig: options.tokens,
-            user: {
-              id: String(user.id),
-              applicationContext: user.applicationContext as null | string | undefined,
-              email: user.email as string,
-            },
-            userAgent: req.headers?.get?.('user-agent') || undefined,
+            req,
+            respectLockout: options.accountLockout.blockPasswordlessLogins,
+            userId: String(user.id),
             usersSlug: options.usersSlug,
           })
 
-          // Update last login
-          await asLoosePayload(payload).update({
+          const refreshedUser = await asLoosePayload(payload).findByID({
             id: String(user.id),
             collection: options.usersSlug,
-            context: { skipHooks: true },
-            data: {
-              lastLoginAt: new Date().toISOString(),
-              lastLoginIp: getClientIp(req),
-            },
+            depth: 0,
           })
 
-          // Redirect with cookies.
-          // Users with incomplete profiles are only redirected to an
-          // onboarding UI when the app configured one (`onboarding.path`);
-          // otherwise `returnUrl` is honored (default: the admin route).
           const needsOnboarding =
             options.enableOnboarding &&
-            (!user.firstName || !user.lastName || !user.onboardingComplete)
+            (!refreshedUser.firstName ||
+              !refreshedUser.lastName ||
+              !refreshedUser.onboardingComplete)
+
           const onboardingPath =
             needsOnboarding ?
               getOnboardingPath(options, stateData.appContext, req.headers?.get?.('host'))
             : undefined
+
           const redirectUrl =
             onboardingPath ?
               `${onboardingPath}?step=onboarding`
             : stateData.returnUrl || options.adminRoute
+
           const headers = new Headers()
+          headers.set('Cache-Control', 'no-store')
           headers.set('Location', `${origin}${redirectUrl}`)
-          headers.append(
-            'Set-Cookie',
-            buildAuthCookieHeader(
-              'payload-token',
-              session.accessToken,
-              options.tokens.accessTokenLifetime,
-              options.cookieSecure,
-            ),
-          )
-          headers.append(
-            'Set-Cookie',
-            buildAuthCookieHeader(
-              'refresh-token',
-              session.refreshToken,
-              Math.floor((session.expiresAt.getTime() - Date.now()) / 1000),
-              options.cookieSecure,
-            ),
+          headers.append('Set-Cookie', session.cookie)
+          headers.append('Set-Cookie', buildExpiredStateCookie(options))
+
+          payload.logger.info(
+            { clientIp: getClientIp(req), provider, userId: String(user.id) },
+            'OAuth login successful',
           )
 
           return new Response(null, { headers, status: 302 })
         } catch (error) {
           payload.logger.error({ err: error, provider }, 'OAuth callback failed')
-          const fallbackOrigin = getRequestOrigin(req, options.serverURL)
-          return Response.redirect(`${fallbackOrigin}/login?error=oauth_failed`)
+          return failureRedirect(req, 'oauth_failed')
         }
       },
       method: 'get',

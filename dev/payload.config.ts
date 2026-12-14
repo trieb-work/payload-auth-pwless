@@ -50,6 +50,7 @@ const buildConfigWithMemoryDB = async () => {
 
   return buildConfig({
     admin: {
+      autoRefresh: true,
       importMap: {
         baseDir: path.resolve(dirname),
       },
@@ -59,7 +60,37 @@ const buildConfigWithMemoryDB = async () => {
         slug: 'users',
         admin: { useAsTitle: 'email' },
         auth: true,
-        fields: [{ name: 'name', type: 'text' }],
+        fields: [
+          { name: 'name', type: 'text' },
+          {
+            name: 'role',
+            type: 'select',
+            defaultValue: 'editor',
+            options: [
+              { label: 'Admin', value: 'admin' },
+              { label: 'Editor', value: 'editor' },
+              { label: 'Viewer (no login)', value: 'viewer' },
+            ],
+            saveToJWT: true,
+          },
+          // Relationship roles: a relationship to a separate `roles`
+          // collection. Used by the integration test that proves
+          // `access.allowedRoles` works with populated/relationship roles.
+          {
+            name: 'roles',
+            type: 'relationship',
+            hasMany: true,
+            relationTo: 'roles',
+          },
+        ],
+      },
+      {
+        slug: 'roles',
+        admin: { useAsTitle: 'name' },
+        fields: [
+          { name: 'name', type: 'text', required: true },
+          { name: 'slug', type: 'text', index: true, required: true, unique: true },
+        ],
       },
       {
         slug: 'posts',
@@ -88,28 +119,40 @@ const buildConfigWithMemoryDB = async () => {
     },
     plugins: [
       authPlugin({
-        // Exercise application contexts: two frontends with different
-        // session lifetimes and login paths.
+        // Only staff accounts may request magic links or add passkeys. Without
+        // this, every existing user of the users collection would qualify.
+        access: {
+          allowedRoles: ['admin', 'editor'],
+        },
+        // Exercise application contexts: two frontends with different login
+        // paths and email branding.
         agentLogin: {
-          // Dev/test-only fixed secret — the endpoint is also gated to
-          // localhost hostnames, so this never carries risk outside the
-          // zero-config dev/e2e sandbox.
-          secret: 'dev-agent-login-secret',
+          // Dev/test-only secret — the endpoint is also gated to localhost
+          // hostnames, so this never carries risk outside the zero-config
+          // dev/e2e sandbox. Override it with AGENT_AUTO_LOGIN_SECRET.
+          secret: process.env.AGENT_AUTO_LOGIN_SECRET || 'dev-agent-login-secret',
+          // The access rule below only admits admin/editor, so the auto-created
+          // agent account has to carry a role that passes it.
+          userData: { role: 'admin' },
         },
         contexts: {
           app: {
             loginPath: '/login',
-            sessionLifetime: 30 * 24 * 60 * 60, // 30 days
           },
           backoffice: {
             email: {
               subject: 'Sign in to the back office',
             },
             loginPath: '/admin/login',
-            sessionLifetime: 8 * 60 * 60, // 8 hours
           },
         },
         defaultContext: 'app',
+        email: {
+          branding: {
+            primaryColor: '#2563eb',
+            productName: 'Payload Auth Dev',
+          },
+        },
         enableAgentLogin: true,
         rpName: 'Payload Auth Dev',
         serverURL: process.env.NEXT_PUBLIC_SERVER_URL || 'http://localhost:3000',

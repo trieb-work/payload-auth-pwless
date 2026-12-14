@@ -11,31 +11,7 @@ import { DEFAULT_ROLE_DOCUMENT_KEYS } from './utilities/access'
  * Raise it (e.g. 90 days) together with `admin.autoRefresh: true` for
  * long-lived admin sessions.
  */
-export const DEFAULT_ACCESS_TOKEN_LIFETIME = 15 * 60
-
-/**
- * Lifetime of a v0.2.0 `sessions` record, in seconds.
- *
- * @deprecated Legacy: only the flows that still use the old session record read
- * this. It disappears once every flow issues Payload-native sessions.
- */
-export const DEFAULT_SESSION_LIFETIME = 7 * 24 * 60 * 60
-
-/**
- * Slug of the v0.2.0 `sessions` collection.
- *
- * @deprecated Legacy: kept while the not-yet-migrated flows still write session
- * records there.
- */
-export const DEFAULT_SESSIONS_COLLECTION_SLUG = 'sessions'
-
-/**
- * Name of the v0.2.0 custom auth strategy.
- *
- * @deprecated Legacy: the custom strategy is removed once every flow issues
- * Payload-native sessions, because Payload can only verify sessions it signed.
- */
-export const AUTH_STRATEGY_NAME = 'payload-auth'
+export const DEFAULT_ACCESS_TOKEN_LIFETIME = 2 * 60 * 60
 
 /**
  * Default magic link validity in seconds (15 minutes).
@@ -241,15 +217,6 @@ export interface ApplicationContextConfig {
    * @default '/login'
    */
   loginPath?: string
-  /**
-   * Session lifetime for this context, in seconds.
-   *
-   * @deprecated Legacy: Payload-native sessions all use the users collection's
-   * `auth.tokenExpiration` (`tokens.accessTokenLifetime`), so a per-context
-   * lifetime no longer exists.
-   * @default DEFAULT_SESSION_LIFETIME (7 days)
-   */
-  sessionLifetime?: number
 }
 
 /**
@@ -443,7 +410,7 @@ export interface MagicLinkConfig {
    * 300–1500 ms a transactional provider usually needs. It is a mitigation, not
    * a guarantee — a provider slower than the floor still leaks timing, so send
    * mail through a queue if your threat model includes address enumeration.
-   * @default 400
+   * @default 1200
    */
   minResponseMs?: number
 }
@@ -667,12 +634,6 @@ export interface TokenConfig {
    */
   accessTokenLifetime?: number
   /**
-   * @deprecated Legacy: used by the old session record only. Payload-native
-   * sessions use `accessTokenLifetime`.
-   * @default DEFAULT_SESSION_LIFETIME (7 days)
-   */
-  defaultSessionLifetime?: number
-  /**
    * Magic link validity in seconds.
    * @default 900 (15 minutes)
    */
@@ -711,19 +672,6 @@ export interface AdminUIConfig {
    * Defaults to the admin route of the Payload config (usually `/admin`).
    */
   redirectPath?: string
-}
-
-/**
- * @deprecated Legacy: the scheduled cleanup job only exists for the v0.2.0
- * `sessions` collection. Payload's own `sessions` array is trimmed by Payload.
- */
-export interface SessionCleanupConfig {
-  /** Cron expression for the cleanup job. @default '0 2 * * *' */
-  cron?: string
-  /** Whether the cleanup job is registered. @default true */
-  enabled?: boolean
-  /** Job queue name. @default 'default' */
-  queue?: string
 }
 
 /**
@@ -855,7 +803,6 @@ export interface PayloadAuthPluginConfig {
    * @default 'Payload'
    */
   rpName?: string
-  serverURL?: string
   /**
    * The URL of the application, used for OAuth callbacks and magic link
    * URLs. Falls back to the `NEXT_PUBLIC_SERVER_URL` env var. In production
@@ -864,15 +811,7 @@ export interface PayloadAuthPluginConfig {
    * back to `http://localhost:3000`, which would produce non-Secure cookies,
    * localhost magic link URLs and a localhost WebAuthn rpID.
    */
-  /**
-   * @deprecated Legacy: scheduling for the v0.2.0 session-record cleanup job.
-   */
-  sessionCleanup?: SessionCleanupConfig
-  /**
-   * @deprecated Legacy: slug of the v0.2.0 `sessions` collection.
-   * @default 'sessions'
-   */
-  sessionsCollectionSlug?: string
+  serverURL?: string
   /** Token configuration options. */
   tokens?: TokenConfig
   /**
@@ -894,11 +833,7 @@ export interface PayloadAuthPluginConfig {
  */
 export interface ResolvedTokenConfig {
   accessTokenLifetime: number
-  /** @deprecated Legacy, see `TokenConfig.defaultSessionLifetime`. */
-  defaultSessionLifetime: number
   magicLinkValidity: number
-  /** @deprecated Legacy, see `ApplicationContextConfig.sessionLifetime`. */
-  sessionLifetimes: Record<string, number>
 }
 
 /**
@@ -983,10 +918,6 @@ export interface ResolvedAuthPluginOptions {
   rpIDExplicit: boolean
   rpName: string
   serverURL: string
-  /** @deprecated Legacy, see `PayloadAuthPluginConfig.sessionCleanup`. */
-  sessionCleanup: Required<SessionCleanupConfig>
-  /** @deprecated Legacy, see `PayloadAuthPluginConfig.sessionsCollectionSlug`. */
-  sessionsSlug: string
   tokens: ResolvedTokenConfig
   usersSlug: string
   webauthn: {
@@ -1029,7 +960,7 @@ export function resolveDefaultClientIpHeaders(
  * `MagicLinkConfig.minResponseMs`. Chosen above the 300–1500 ms a
  * transactional mail provider typically needs.
  */
-export const DEFAULT_MAGIC_LINK_MIN_RESPONSE_MS = 400
+export const DEFAULT_MAGIC_LINK_MIN_RESPONSE_MS = 1200
 
 /**
  * How much longer a magic link *JWT* stays signed than the database record
@@ -1144,16 +1075,9 @@ export function resolveOptions(opts: PayloadAuthPluginConfig = {}): ResolvedAuth
   const contexts = opts.contexts ?? {}
   const contextNames = Object.keys(contexts)
 
-  const enableOAuth = opts.enableOAuth ?? true
+  const enableOAuth = opts.enableOAuth ?? false
   const enableWebAuthn = opts.enableWebAuthn ?? true
   const defaultContext = opts.defaultContext ?? contextNames[0]
-
-  const defaultSessionLifetime = opts.tokens?.defaultSessionLifetime ?? DEFAULT_SESSION_LIFETIME
-  const sessionLifetimes: Record<string, number> = {}
-
-  for (const name of contextNames) {
-    sessionLifetimes[name] = contexts[name].sessionLifetime ?? defaultSessionLifetime
-  }
 
   const roleFields =
     opts.access?.roleFields ??
@@ -1204,7 +1128,7 @@ export function resolveOptions(opts: PayloadAuthPluginConfig = {}): ResolvedAuth
     enableWebAuthn,
     magicLink: {
       allowUser: opts.magicLink?.allowUser,
-      autoCreateUsers: opts.magicLink?.autoCreateUsers ?? true,
+      autoCreateUsers: opts.magicLink?.autoCreateUsers ?? false,
       getLoginPath: opts.magicLink?.getLoginPath,
       minResponseMs: opts.magicLink?.minResponseMs ?? DEFAULT_MAGIC_LINK_MIN_RESPONSE_MS,
     },
@@ -1233,12 +1157,6 @@ export function resolveOptions(opts: PayloadAuthPluginConfig = {}): ResolvedAuth
         opts.rateLimit?.passkeyRegisterPerUser ?? DEFAULT_RATE_LIMITS.passkeyRegisterPerUser,
     },
     rateLimitSlug: opts.rateLimitCollectionSlug ?? DEFAULT_RATE_LIMITS_COLLECTION_SLUG,
-    sessionCleanup: {
-      cron: opts.sessionCleanup?.cron ?? '0 2 * * *',
-      enabled: opts.sessionCleanup?.enabled ?? true,
-      queue: opts.sessionCleanup?.queue ?? 'default',
-    },
-    sessionsSlug: opts.sessionsCollectionSlug ?? DEFAULT_SESSIONS_COLLECTION_SLUG,
     // `rpIDExplicit` is what makes the configured rpID win over the request
     // host; the derived value is only a fallback for local/dev installs.
     rpID: opts.rpID || url.hostname,
@@ -1247,9 +1165,7 @@ export function resolveOptions(opts: PayloadAuthPluginConfig = {}): ResolvedAuth
     serverURL,
     tokens: {
       accessTokenLifetime: opts.tokens?.accessTokenLifetime ?? DEFAULT_ACCESS_TOKEN_LIFETIME,
-      defaultSessionLifetime,
       magicLinkValidity: opts.tokens?.magicLinkValidity ?? DEFAULT_MAGIC_LINK_VALIDITY,
-      sessionLifetimes,
     },
     usersSlug: opts.usersCollectionSlug ?? DEFAULT_USERS_COLLECTION_SLUG,
     webauthn: {

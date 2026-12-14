@@ -8,11 +8,10 @@
  * not bundle a stylesheet or depend on a UI library.
  */
 
-import type { AuthenticationResponseJSON, RegistrationResponseJSON } from '@simplewebauthn/browser'
-
-import { startAuthentication, startRegistration } from '@simplewebauthn/browser'
 import { useRouter, useSearchParams } from 'next/navigation'
 import { useCallback, useEffect, useState } from 'react'
+
+import { authenticateWithPasskey, guessDeviceName, registerPasskey } from './shared/passkeyClient'
 
 type LoginStep = 'add-passkey' | 'email' | 'magic-link-sent' | 'onboarding' | 'success'
 
@@ -257,6 +256,11 @@ export function LoginForm({
       setIsLoading(true)
       setError(null)
 
+      // Keep the single-use token out of the address bar and browser history.
+      if (typeof window !== 'undefined') {
+        window.history.replaceState(null, '', window.location.pathname)
+      }
+
       try {
         const res = await fetch('/api/auth/magic-link/verify', {
           body: JSON.stringify({ token }),
@@ -358,39 +362,12 @@ export function LoginForm({
     setError(null)
 
     try {
-      // Get authentication options from server
-      const optionsRes = await fetch('/api/auth/webauthn/authenticate-options', {
-        body: JSON.stringify({}),
-        headers: { 'Content-Type': 'application/json' },
-        method: 'POST',
-      })
+      // The WebAuthn ceremony (options → browser prompt → verify) is bound to
+      // this browser through a short-lived HttpOnly challenge cookie, so no
+      // challenge value is passed through the component.
+      const result = await authenticateWithPasskey({ mediation: 'optional' })
 
-      if (!optionsRes.ok) {
-        throw new Error(copy.errorGeneric)
-      }
-
-      const { challengeToken, options } = await optionsRes.json()
-
-      // Trigger browser passkey dialog
-      const credential: AuthenticationResponseJSON = await startAuthentication({
-        optionsJSON: options,
-      })
-
-      // Verify with server
-      const verifyRes = await fetch('/api/auth/webauthn/authenticate-verify', {
-        body: JSON.stringify({ challengeToken, response: credential }),
-        headers: { 'Content-Type': 'application/json' },
-        method: 'POST',
-      })
-
-      if (!verifyRes.ok) {
-        const data = await verifyRes.json()
-        throw new Error(data.error || copy.errorGeneric)
-      }
-
-      const data = await verifyRes.json()
-
-      if (enableOnboarding && data.needsOnboarding) {
+      if (enableOnboarding && result.needsOnboarding) {
         setStep('onboarding')
       } else {
         await checkAndShowPasskeyPrompt()
@@ -411,29 +388,7 @@ export function LoginForm({
     setError(null)
 
     try {
-      const optionsRes = await fetch('/api/auth/webauthn/register-options', {
-        headers: { 'Content-Type': 'application/json' },
-        method: 'POST',
-      })
-
-      if (!optionsRes.ok) {
-        throw new Error(copy.errorGeneric)
-      }
-
-      const { challengeToken, options } = await optionsRes.json()
-
-      const credential: RegistrationResponseJSON = await startRegistration({ optionsJSON: options })
-
-      const verifyRes = await fetch('/api/auth/webauthn/register-verify', {
-        body: JSON.stringify({ challengeToken, response: credential }),
-        headers: { 'Content-Type': 'application/json' },
-        method: 'POST',
-      })
-
-      if (!verifyRes.ok) {
-        const data = await verifyRes.json()
-        throw new Error(data.error || copy.errorGeneric)
-      }
+      await registerPasskey(guessDeviceName())
 
       setStep('success')
       setTimeout(() => router.push(returnUrl), 1000)
@@ -575,6 +530,7 @@ export function LoginForm({
               {copy.firstNameLabel}
             </label>
             <input
+              aria-label={copy.firstNameLabel}
               className="payload-auth-input"
               data-testid="onboarding-first-name"
               disabled={isLoading}
@@ -591,6 +547,7 @@ export function LoginForm({
               {copy.lastNameLabel}
             </label>
             <input
+              aria-label={copy.lastNameLabel}
               className="payload-auth-input"
               data-testid="onboarding-last-name"
               disabled={isLoading}
@@ -672,6 +629,7 @@ export function LoginForm({
               {copy.emailLabel}
             </label>
             <input
+              aria-label={copy.emailLabel}
               autoComplete="email webauthn"
               className="payload-auth-input"
               data-testid="login-email"
