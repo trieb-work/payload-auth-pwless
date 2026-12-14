@@ -10,6 +10,7 @@ import { createMagicLinkEndpoints } from '../../src/endpoints/magic-link'
 import { createRefreshEndpoints } from '../../src/endpoints/refresh'
 import { resolveOptions } from '../../src/types'
 import { cleanupExpiredAuthRecords } from '../../src/utilities/cleanupAuthRecords'
+import { issuePayloadSession } from '../../src/utilities/nativeSession'
 import { generateUnusablePassword } from '../../src/utilities/passwords'
 import { hashToken } from '../../src/utilities/tokens'
 

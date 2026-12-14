@@ -63,6 +63,14 @@ export const pluginTranslations = {
         rename: 'Umbenennen',
         renamed: 'Bezeichnung gespeichert.',
       },
+      passwordLoginDisabled: {
+        backToLogin: 'Zur Anmeldung',
+        createFirstUserBody:
+          'Die Registrierung per Passwort ist deaktiviert. Legen Sie den ersten Benutzer über ein Seed-Skript, eine Migration oder die Local API an.',
+        forgotBody:
+          'Passwort-Login ist deaktiviert, es gibt kein Passwort zurückzusetzen. Melden Sie sich mit einem Anmeldelink oder Passkey an.',
+        heading: 'Nicht verfügbar',
+      },
     },
   },
   en: {
@@ -117,6 +125,14 @@ export const pluginTranslations = {
         passkeyDefaultName: 'Passkey',
         rename: 'Rename',
         renamed: 'Label saved.',
+      },
+      passwordLoginDisabled: {
+        backToLogin: 'Back to sign in',
+        createFirstUserBody:
+          'Registration with a password is disabled. Create the first user with a seed script, a migration or the Local API.',
+        forgotBody:
+          'Password login is disabled, so there is no password to reset. Sign in with a magic link or a passkey instead.',
+        heading: 'Not available',
       },
     },
   },
