@@ -2,15 +2,15 @@ import type { PayloadRequest } from 'payload'
 
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
-import type { ResolvedAuthPluginOptions } from '../types'
+import type { ResolvedAuthPluginOptions } from '../types.js'
 
-import { resolveOptions } from '../types'
+import { resolveOptions } from '../types.js'
 import {
   findRpIDOriginMismatches,
   isHostWithinRpID,
   resetWebAuthnWarnings,
   resolveWebAuthnRP,
-} from './webauthnRP'
+} from './webauthnRP.js'
 
 function makeOptions(
   overrides: Parameters<typeof resolveOptions>[0] = {},

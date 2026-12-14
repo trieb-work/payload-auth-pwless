@@ -1,8 +1,8 @@
 import type { CollectionAfterChangeHook } from 'payload'
 
-import type { ResolvedAuthPluginOptions } from '../types'
+import type { ResolvedAuthPluginOptions } from '../types.js'
 
-import { revokeAllPayloadSessions } from '../utilities/nativeSession'
+import { revokeAllPayloadSessions } from '../utilities/nativeSession.js'
 
 /**
  * Fields whose change invalidates the sessions that were issued while the old

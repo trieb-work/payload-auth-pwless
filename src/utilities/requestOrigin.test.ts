@@ -1,8 +1,8 @@
 import { describe, expect, it } from 'vitest'
 
-import { createMockPayload, makeRequest } from '../../tests/helpers/mockPayload'
-import { resolveOptions } from '../types'
-import { buildMagicLinkUrl, isSafeRedirectPath, resolveTrustedOrigin } from './requestOrigin'
+import { createMockPayload, makeRequest } from '../../tests/helpers/mockPayload.js'
+import { resolveOptions } from '../types.js'
+import { buildMagicLinkUrl, isSafeRedirectPath, resolveTrustedOrigin } from './requestOrigin.js'
 
 const { payload } = createMockPayload()
 

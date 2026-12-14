@@ -11,7 +11,7 @@ import {
   DEFAULT_WEBAUTHN_COLLECTION_SLUG,
   resolveConfiguredOAuthProviders,
   resolveOptions,
-} from './types'
+} from './types.js'
 
 describe('defaults', () => {
   it("matches Payload's own token lifetime so sessions behave identically", () => {

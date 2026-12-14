@@ -1,6 +1,6 @@
 import type { Payload, PayloadRequest } from 'payload'
 
-import { asLoosePayload } from './loosePayload'
+import { asLoosePayload } from './loosePayload.js'
 
 export type ChallengeType = 'authentication' | 'registration'
 

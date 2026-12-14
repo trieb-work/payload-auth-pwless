@@ -6,9 +6,9 @@ import type {
   EmailTemplateName,
   MagicLinkEmailConfig,
   ResolvedAuthPluginOptions,
-} from '../types'
+} from '../types.js'
 
-import { type EmailTexts, magicLinkCopy, passkeyAddedCopy } from './emailMessages'
+import { type EmailTexts, magicLinkCopy, passkeyAddedCopy } from './emailMessages.js'
 
 const DEFAULT_PRIMARY_COLOR = '#2563eb'
 

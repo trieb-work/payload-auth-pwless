@@ -2,8 +2,8 @@ import type { PayloadRequest } from 'payload'
 
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 
-import { resolveOptions } from '../types'
-import { createOnboardingEndpoints } from './onboarding'
+import { resolveOptions } from '../types.js'
+import { createOnboardingEndpoints } from './onboarding.js'
 
 beforeAll(() => {
   vi.stubEnv('PAYLOAD_SECRET', 'test-secret-for-payload-auth-unit-tests-min-32-chars')

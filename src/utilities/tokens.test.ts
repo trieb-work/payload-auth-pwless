@@ -7,7 +7,7 @@ import {
   signOAuthState,
   verifyMagicLinkToken,
   verifyOAuthState,
-} from './tokens'
+} from './tokens.js'
 
 const RAW_SECRET = 'test-secret-for-payload-auth-unit-tests-min-32-chars'
 

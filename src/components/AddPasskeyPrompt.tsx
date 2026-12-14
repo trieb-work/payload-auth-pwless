@@ -26,8 +26,8 @@ import {
   passkeyErrorKey,
   registerPasskey,
   supportsPasskeys,
-} from './shared/passkeyClient'
-import { usePluginT } from './shared/usePluginT'
+} from './shared/passkeyClient.js'
+import { usePluginT } from './shared/usePluginT.js'
 
 export interface AddPasskeyPromptProps {
   /**

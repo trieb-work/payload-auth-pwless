@@ -2,8 +2,8 @@ import type { Field, FieldAccess, PayloadRequest } from 'payload'
 
 import { describe, expect, it } from 'vitest'
 
-import { resolveOptions } from '../types'
-import { buildUserFields } from './userFields'
+import { resolveOptions } from '../types.js'
+import { buildUserFields } from './userFields.js'
 
 function fieldNamed(
   fields: Field[],

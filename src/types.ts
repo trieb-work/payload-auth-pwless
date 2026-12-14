@@ -1,6 +1,6 @@
 import type { Payload, PayloadRequest } from 'payload'
 
-import { DEFAULT_ROLE_DOCUMENT_KEYS } from './utilities/access'
+import { DEFAULT_ROLE_DOCUMENT_KEYS } from './utilities/access.js'
 
 /**
  * Default lifetime of the Payload auth JWT (and of the matching entry in the

@@ -2,10 +2,10 @@ import type { CollectionBeforeLoginHook, PayloadRequest } from 'payload'
 
 import { AuthenticationError } from 'payload'
 
-import type { AccessMethod, ResolvedAuthPluginOptions } from '../types'
+import type { AccessMethod, ResolvedAuthPluginOptions } from '../types.js'
 
-import { evaluateAccess } from '../utilities/access'
-import { loadUserForAccessCheck } from '../utilities/loginGuard'
+import { evaluateAccess } from '../utilities/access.js'
+import { loadUserForAccessCheck } from '../utilities/loginGuard.js'
 
 /**
  * Request-context key used by the plugin's own flows to tell the guard which

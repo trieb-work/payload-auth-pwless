@@ -2,7 +2,7 @@ import type { PayloadRequest } from 'payload'
 
 import { describe, expect, it } from 'vitest'
 
-import { resolveRequestLanguage } from './loginGuard'
+import { resolveRequestLanguage } from './loginGuard.js'
 
 function makeReq(args: { acceptLanguage?: string; language?: string }): PayloadRequest {
   return {

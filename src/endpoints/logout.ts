@@ -3,14 +3,14 @@ import type { Endpoint, Payload, PayloadRequest } from 'payload'
 import { logoutOperation } from 'payload'
 import { generateExpiredPayloadCookie } from 'payload/shared'
 
-import type { ResolvedAuthPluginOptions } from '../types'
+import type { ResolvedAuthPluginOptions } from '../types.js'
 
-import { isSessionUserForCollection } from '../utilities/access'
-import { asCollectionSlug } from '../utilities/collectionSlug'
-import { authJson } from '../utilities/cookies'
-import { getClientIdentifier, getClientIp } from '../utilities/getClientIp'
-import { revokeAllPayloadSessions } from '../utilities/nativeSession'
-import { consumeRateLimit, rateLimitHeaders } from '../utilities/rateLimiter'
+import { isSessionUserForCollection } from '../utilities/access.js'
+import { asCollectionSlug } from '../utilities/collectionSlug.js'
+import { authJson } from '../utilities/cookies.js'
+import { getClientIdentifier, getClientIp } from '../utilities/getClientIp.js'
+import { revokeAllPayloadSessions } from '../utilities/nativeSession.js'
+import { consumeRateLimit, rateLimitHeaders } from '../utilities/rateLimiter.js'
 
 /** Legacy cookie name from v0.2.0, cleared so upgrades lose it cleanly. */
 const LEGACY_REFRESH_COOKIE = 'refresh-token'

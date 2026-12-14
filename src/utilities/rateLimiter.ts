@@ -2,7 +2,7 @@ import type { Payload, PayloadRequest } from 'payload'
 
 import { createHash, createHmac } from 'crypto'
 
-import { asLoosePayload } from './loosePayload'
+import { asLoosePayload } from './loosePayload.js'
 
 /**
  * Fixed-window rate limiting backed by the database.

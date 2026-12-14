@@ -2,8 +2,8 @@ import type { Payload } from 'payload'
 
 import { describe, expect, it, vi } from 'vitest'
 
-import { createMockPayload, makeRequest } from '../../tests/helpers/mockPayload'
-import { resolveOptions } from '../types'
+import { createMockPayload, makeRequest } from '../../tests/helpers/mockPayload.js'
+import { resolveOptions } from '../types.js'
 import {
   evaluateAccess,
   extractUserRoles,
@@ -12,7 +12,7 @@ import {
   isEmailDomainAllowed,
   normalizeRoleEntry,
   resolveUserRoles,
-} from './access'
+} from './access.js'
 
 const { payload: mockPayload } = createMockPayload()
 const payload = mockPayload as unknown as Payload

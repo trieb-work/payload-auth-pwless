@@ -25,8 +25,8 @@ import {
   registerPasskey,
   renamePasskey,
   supportsPasskeys,
-} from './shared/passkeyClient'
-import { usePluginT } from './shared/usePluginT'
+} from './shared/passkeyClient.js'
+import { usePluginT } from './shared/usePluginT.js'
 
 function formatDate(dateString: null | string | undefined, fallback: string): string {
   if (!dateString) {

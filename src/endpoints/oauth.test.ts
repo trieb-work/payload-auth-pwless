@@ -2,9 +2,9 @@ import type { PayloadRequest } from 'payload'
 
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
 
-import { createMockPayload } from '../../tests/helpers/mockPayload'
-import { resolveOptions } from '../types'
-import { createOAuthEndpoints } from './oauth'
+import { createMockPayload } from '../../tests/helpers/mockPayload.js'
+import { resolveOptions } from '../types.js'
+import { createOAuthEndpoints } from './oauth.js'
 
 beforeAll(() => {
   vi.stubEnv('PAYLOAD_SECRET', 'test-secret-for-payload-auth-unit-tests-min-32-chars')

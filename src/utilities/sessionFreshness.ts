@@ -1,6 +1,6 @@
 import type { Payload, PayloadRequest } from 'payload'
 
-import { asCollectionSlug } from './collectionSlug'
+import { asCollectionSlug } from './collectionSlug.js'
 
 interface StoredSession {
   createdAt?: Date | string

@@ -2,9 +2,13 @@ import type { PayloadRequest } from 'payload'
 
 import { describe, expect, it } from 'vitest'
 
-import { createMockPayload, makeRequest, type MockPayload } from '../../tests/helpers/mockPayload'
-import { resolveOptions } from '../types'
-import { createRevokeSessionsOnAccessChangeHook } from './accessChange'
+import {
+  createMockPayload,
+  makeRequest,
+  type MockPayload,
+} from '../../tests/helpers/mockPayload.js'
+import { resolveOptions } from '../types.js'
+import { createRevokeSessionsOnAccessChangeHook } from './accessChange.js'
 
 function options(access: NonNullable<Parameters<typeof resolveOptions>[0]>['access']) {
   return resolveOptions({ access, serverURL: 'https://example.com' })

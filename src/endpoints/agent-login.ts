@@ -2,12 +2,12 @@ import type { Endpoint, PayloadRequest } from 'payload'
 
 import { timingSafeEqual } from 'crypto'
 
-import type { ResolvedAuthPluginOptions } from '../types'
+import type { ResolvedAuthPluginOptions } from '../types.js'
 
-import { asLoosePayload } from '../utilities/loosePayload'
-import { issuePayloadSession } from '../utilities/nativeSession'
-import { generateUnusablePassword } from '../utilities/passwords'
-import { isSafeRedirectPath } from '../utilities/requestOrigin'
+import { asLoosePayload } from '../utilities/loosePayload.js'
+import { issuePayloadSession } from '../utilities/nativeSession.js'
+import { generateUnusablePassword } from '../utilities/passwords.js'
+import { isSafeRedirectPath } from '../utilities/requestOrigin.js'
 
 /**
  * Constant-time comparison of two secrets. Length differences are folded into

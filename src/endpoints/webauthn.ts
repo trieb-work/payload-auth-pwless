@@ -8,33 +8,37 @@ import {
   verifyRegistrationResponse,
 } from '@simplewebauthn/server'
 
-import type { ResolvedAuthPluginOptions } from '../types'
+import type { ResolvedAuthPluginOptions } from '../types.js'
 
-import { CHALLENGE_COOKIE_NAME } from '../types'
-import { isSessionUserForCollection } from '../utilities/access'
+import { CHALLENGE_COOKIE_NAME } from '../types.js'
+import { isSessionUserForCollection } from '../utilities/access.js'
 import {
   authJson,
   buildChallengeCookie,
   buildExpiredChallengeCookie,
   getRequestCookie,
   isTrustedOrigin,
-} from '../utilities/cookies'
+} from '../utilities/cookies.js'
 import {
   buildPasskeyAddedEmail,
   resolveEmailConfig,
   resolveEmailFrom,
-} from '../utilities/emailTemplates'
-import { getClientIdentifier, getClientIp } from '../utilities/getClientIp'
+} from '../utilities/emailTemplates.js'
+import { getClientIdentifier, getClientIp } from '../utilities/getClientIp.js'
 import {
   isLoginAllowedForUser,
   loadUserForAccessCheck,
   resolveRequestLanguage,
-} from '../utilities/loginGuard'
-import { asLoosePayload, type LooseDoc } from '../utilities/loosePayload'
-import { issuePayloadSession } from '../utilities/nativeSession'
-import { consumeRateLimit, rateLimitHeaders } from '../utilities/rateLimiter'
-import { checkSessionFreshness } from '../utilities/sessionFreshness'
-import { consumeChallenge, createChallenge, deleteChallenge } from '../utilities/webauthnChallenges'
+} from '../utilities/loginGuard.js'
+import { asLoosePayload, type LooseDoc } from '../utilities/loosePayload.js'
+import { issuePayloadSession } from '../utilities/nativeSession.js'
+import { consumeRateLimit, rateLimitHeaders } from '../utilities/rateLimiter.js'
+import { checkSessionFreshness } from '../utilities/sessionFreshness.js'
+import {
+  consumeChallenge,
+  createChallenge,
+  deleteChallenge,
+} from '../utilities/webauthnChallenges.js'
 import {
   DEFAULT_PASSKEY_NAME,
   fromBase64Url,
@@ -43,8 +47,8 @@ import {
   sanitizePasskeyName,
   toBase64Url,
   toWebAuthnTransports,
-} from '../utilities/webauthnHelpers'
-import { resolveWebAuthnRP } from '../utilities/webauthnRP'
+} from '../utilities/webauthnHelpers.js'
+import { resolveWebAuthnRP } from '../utilities/webauthnRP.js'
 
 /**
  * Every authentication failure returns this message, whether the credential is

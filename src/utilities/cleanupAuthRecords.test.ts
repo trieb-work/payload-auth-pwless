@@ -2,7 +2,7 @@ import type { Payload } from 'payload'
 
 import { describe, expect, it, vi } from 'vitest'
 
-import { cleanupExpiredAuthRecords } from './cleanupAuthRecords'
+import { cleanupExpiredAuthRecords } from './cleanupAuthRecords.js'
 
 interface Call {
   collection: string

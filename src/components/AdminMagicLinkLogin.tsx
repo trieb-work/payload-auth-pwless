@@ -22,8 +22,8 @@ import {
   DEFAULT_API_BASE,
   passkeyErrorKey,
   supportsConditionalUI,
-} from './shared/passkeyClient'
-import { usePluginT } from './shared/usePluginT'
+} from './shared/passkeyClient.js'
+import { usePluginT } from './shared/usePluginT.js'
 
 export interface AdminMagicLinkLoginProps {
   /**

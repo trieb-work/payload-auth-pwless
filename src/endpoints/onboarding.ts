@@ -1,10 +1,10 @@
 import type { Endpoint, PayloadRequest } from 'payload'
 
-import type { ResolvedAuthPluginOptions } from '../types'
+import type { ResolvedAuthPluginOptions } from '../types.js'
 
-import { isSessionUserForCollection } from '../utilities/access'
-import { asLoosePayload } from '../utilities/loosePayload'
-import { validateOnboardingRequest } from '../utilities/validation'
+import { isSessionUserForCollection } from '../utilities/access.js'
+import { asLoosePayload } from '../utilities/loosePayload.js'
+import { validateOnboardingRequest } from '../utilities/validation.js'
 
 /**
  * Creates the onboarding endpoint:

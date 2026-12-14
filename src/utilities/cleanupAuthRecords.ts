@@ -5,8 +5,8 @@ import {
   DEFAULT_MAGIC_LINK_TOKENS_COLLECTION_SLUG,
   DEFAULT_RATE_LIMITS_COLLECTION_SLUG,
   PLUGIN_CONFIG_KEY,
-} from '../types'
-import { asLoosePayload } from './loosePayload'
+} from '../types.js'
+import { asLoosePayload } from './loosePayload.js'
 
 /**
  * Collections the cleanup helper sweeps, in the order it sweeps them.

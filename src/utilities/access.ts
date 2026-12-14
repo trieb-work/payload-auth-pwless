@@ -1,6 +1,6 @@
 import type { Payload, PayloadRequest } from 'payload'
 
-import type { AccessMethod, ResolvedAuthPluginOptions } from '../types'
+import type { AccessMethod, ResolvedAuthPluginOptions } from '../types.js'
 
 /**
  * Default keys read from a *populated* relationship document to derive a role
