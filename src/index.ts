@@ -87,7 +87,15 @@ export {
   resolveUserRoles,
 } from './utilities/access'
 export { cleanupExpiredAuthRecords } from './utilities/cleanupAuthRecords'
-export { buildDefaultMagicLinkEmail } from './utilities/emailTemplates'
+export type { EmailCopy, EmailTexts } from './utilities/emailMessages'
+export { magicLinkCopy, passkeyAddedCopy } from './utilities/emailMessages'
+export {
+  buildMagicLinkEmail,
+  buildPasskeyAddedEmail,
+  resolveEmailBranding,
+  resolveEmailConfig,
+  resolveEmailFrom,
+} from './utilities/emailTemplates'
 export { getClientIdentifier, getClientIp } from './utilities/getClientIp'
 export { resolveRequestLanguage } from './utilities/loginGuard'
 export {

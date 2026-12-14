@@ -12,12 +12,14 @@ import { resolveOptions } from '../../src/types'
 import { cleanupExpiredAuthRecords } from '../../src/utilities/cleanupAuthRecords'
 import { issuePayloadSession } from '../../src/utilities/nativeSession'
 import { generateUnusablePassword } from '../../src/utilities/passwords'
-import { hashToken, signMagicLinkToken } from '../../src/utilities/tokens'
+import { hashToken } from '../../src/utilities/tokens'
 
 let payload: Payload
 
 const options = resolveOptions({
   access: { allowedRoles: ['admin', 'editor'] },
+  // Keep the suite fast; the default floor is covered by unit tests.
+  magicLink: { minResponseMs: 0 },
   serverURL: 'http://localhost:3000',
 })
 
@@ -25,6 +27,11 @@ const usersSlug = 'users'
 
 beforeAll(async () => {
   payload = await getPayload({ config })
+  await payload.delete({
+    collection: 'magic-link-tokens',
+    overrideAccess: true,
+    where: {},
+  })
 })
 
 afterAll(async () => {
@@ -50,6 +57,22 @@ function makeRequestFrom(body: unknown, ip: string): PayloadRequest {
   return makeRequest(body, {
     headers: new Headers({ host: 'localhost:3000', 'x-forwarded-for': ip }),
   })
+}
+
+function magicLinkHandler(path: string) {
+  const endpoint = createMagicLinkEndpoints(options).find((entry) => entry.path === path)
+  if (!endpoint) {
+    throw new Error(`endpoint ${path} not found`)
+  }
+  return endpoint.handler
+}
+
+function readTokenFromEmail(html: string | undefined): string {
+  const match = html?.match(/href="([^"]+)"/)
+  if (!match) {
+    throw new Error('no link found in email html')
+  }
+  return new URL(match[1]).searchParams.get('token')!
 }
 
 async function createUser(email: string, role: string): Promise<string> {
@@ -132,85 +155,7 @@ describe('plugin registered collections and fields', () => {
   })
 })
 
-describe('the 0.2.0 flows now end in a Payload-native session (real MongoDB)', () => {
-  it('magic link verify: Payload accepts, refreshes and revokes the session like a native login', async () => {
-    const email = 'int-parity@example.com'
-    const userId = await createUser(email, 'admin')
-
-    // The request half is unchanged in this layer; mint the single-use record
-    // it would have stored, then verify through the endpoint.
-    const token = await signMagicLinkToken({ email })
-    await payload.create({
-      collection: 'magic-link-tokens',
-      data: {
-        email,
-        expiresAt: new Date(Date.now() + 600_000).toISOString(),
-        tokenHash: hashToken(token),
-        user: userId,
-      },
-      overrideAccess: true,
-    })
-
-    const verify = createMagicLinkEndpoints(options).find(
-      (entry) => entry.path === '/auth/magic-link/verify',
-    )!.handler
-    const verifyResponse = await verify(makeRequestFrom({ token }, '10.81.0.1'))
-    expect(verifyResponse.status).toBe(200)
-
-    const sessionCookie = verifyResponse.headers
-      .getSetCookie()
-      .find((cookie) => cookie.startsWith('payload-token='))!
-    const accessToken = /payload-token=([^;]+)/.exec(sessionCookie)![1]
-
-    // 1. Payload's OWN JWT strategy accepts the token.
-    const authResult = await payload.auth({
-      headers: new Headers({ cookie: `payload-token=${accessToken}` }),
-    })
-    expect(authResult.user?.id).toBe(userId)
-
-    // 2. The session id is persisted in the user's `sessions` array.
-    const stored = (await payload.db.findOne({
-      collection: usersSlug,
-      where: { id: { equals: userId } },
-    })) as unknown as { sessions?: { id: string }[] }
-    const claims = JSON.parse(
-      Buffer.from(accessToken.split('.')[1], 'base64url').toString('utf8'),
-    ) as { exp: number; sid: string }
-    expect(stored.sessions).toHaveLength(1)
-    expect(claims.sid).toBe(stored.sessions![0].id)
-
-    // 3. A second click on the same link is refused (single use).
-    expect((await verify(makeRequestFrom({ token }, '10.81.0.2'))).status).toBe(401)
-
-    // 4. Payload's own refresh endpoint refreshes the session.
-    const refreshResponse = await handleEndpoints({
-      config: payload.config,
-      request: new Request('http://localhost:3000/api/users/refresh-token', {
-        headers: { cookie: `payload-token=${accessToken}`, host: 'localhost:3000' },
-        method: 'POST',
-      }),
-    })
-    expect(refreshResponse.status).toBe(200)
-
-    const refreshedToken = /payload-token=([^;]+)/.exec(
-      refreshResponse.headers.getSetCookie().find((cookie) => cookie.startsWith('payload-token='))!,
-    )![1]
-
-    // 5. Payload's own logout revokes it, and the token is dead afterwards.
-    const logoutResponse = await handleEndpoints({
-      config: payload.config,
-      request: new Request('http://localhost:3000/api/users/logout', {
-        headers: { cookie: `payload-token=${refreshedToken}`, host: 'localhost:3000' },
-        method: 'POST',
-      }),
-    })
-    expect(logoutResponse.status).toBe(200)
-
-    await expect(
-      payload.auth({ headers: new Headers({ cookie: `payload-token=${refreshedToken}` }) }),
-    ).resolves.toMatchObject({ user: null })
-  })
-
+describe('a session is only issued for an allowed user (real MongoDB)', () => {
   it('denies the session when no access rule admits the user (deny by default)', async () => {
     const email = 'int-denied@example.com'
     const userId = await createUser(email, 'viewer')
@@ -230,6 +175,537 @@ describe('the 0.2.0 flows now end in a Payload-native session (real MongoDB)', (
       where: { id: { equals: userId } },
     })) as unknown as { sessions?: unknown[] }
     expect(stored.sessions ?? []).toHaveLength(0)
+  })
+})
+
+describe('magic link login against a real Payload + MongoDB', () => {
+  it('logs an allowed user in with a Payload-native session', async () => {
+    resetSentEmails()
+    const email = 'int-admin@example.com'
+    const userId = await createUser(email, 'admin')
+
+    const request = magicLinkHandler('/auth/magic-link/request')
+    const response = await request(makeRequest({ email }))
+
+    expect(response.status).toBe(200)
+    expect(await response.json()).toEqual({ message: expect.any(String), success: true })
+
+    const email1 = findLastEmailTo(email)
+    expect(email1).toBeDefined()
+    expect(email1!.subject).toContain('login link')
+
+    const token = readTokenFromEmail(email1!.html)
+
+    // Hashed at rest: the raw token is nowhere in the database.
+    const stored = await payload.find({
+      collection: 'magic-link-tokens',
+      overrideAccess: true,
+      where: { email: { equals: email } },
+    })
+    expect(stored.docs).toHaveLength(1)
+    expect(stored.docs[0].tokenHash).toBe(hashToken(token))
+    expect(JSON.stringify(stored.docs)).not.toContain(token)
+
+    const verify = magicLinkHandler('/auth/magic-link/verify')
+    const verifyResponse = await verify(makeRequest({ token }))
+    expect(verifyResponse.status).toBe(200)
+
+    const setCookie = verifyResponse.headers.getSetCookie()
+    const sessionCookie = setCookie.find((cookie) => cookie.startsWith('payload-token='))!
+    const accessToken = /payload-token=([^;]+)/.exec(sessionCookie)![1]
+
+    // 1. Payload's OWN JWT strategy accepts the token — the v0.2.0 secret
+    //    mismatch is gone.
+    const authResult = await payload.auth({
+      headers: new Headers({ cookie: `payload-token=${accessToken}` }),
+    })
+    expect(authResult.user?.id).toBe(userId)
+
+    // 2. The session id is persisted in the user's sessions array.
+    const storedUser = (await payload.db.findOne({
+      collection: usersSlug,
+      where: { id: { equals: userId } },
+    })) as unknown as { sessions?: { id: string }[] }
+
+    expect(storedUser.sessions).toHaveLength(1)
+
+    const claims = JSON.parse(
+      Buffer.from(accessToken.split('.')[1], 'base64url').toString('utf8'),
+    ) as { exp: number; sid: string }
+
+    expect(claims.sid).toBe(storedUser.sessions![0].id)
+
+    // 3. A second click on the same link is refused (single use).
+    const replay = await verify(makeRequest({ token }))
+    expect(replay.status).toBe(401)
+
+    // 4. Payload's own refresh endpoint accepts and refreshes the session.
+    const refreshResponse = await handleEndpoints({
+      config: payload.config,
+      request: new Request('http://localhost:3000/api/users/refresh-token', {
+        headers: { cookie: `payload-token=${accessToken}`, host: 'localhost:3000' },
+        method: 'POST',
+      }),
+    })
+
+    expect(refreshResponse.status).toBe(200)
+
+    const refreshedCookie = refreshResponse.headers
+      .getSetCookie()
+      .find((cookie) => cookie.startsWith('payload-token='))!
+    const refreshedToken = /payload-token=([^;]+)/.exec(refreshedCookie)![1]
+
+    const refreshedClaims = JSON.parse(
+      Buffer.from(refreshedToken.split('.')[1], 'base64url').toString('utf8'),
+    ) as { exp: number; sid: string }
+
+    expect(refreshedClaims.sid).toBe(claims.sid)
+    expect(refreshedClaims.exp).toBeGreaterThan(claims.exp - 1)
+
+    // 5. Payload's own logout endpoint revokes the session.
+    const logoutResponse = await handleEndpoints({
+      config: payload.config,
+      request: new Request('http://localhost:3000/api/users/logout', {
+        headers: { cookie: `payload-token=${refreshedToken}`, host: 'localhost:3000' },
+        method: 'POST',
+      }),
+    })
+
+    expect(logoutResponse.status).toBe(200)
+
+    const afterLogout = (await payload.db.findOne({
+      collection: usersSlug,
+      where: { id: { equals: userId } },
+    })) as unknown as { sessions?: { id: string }[] }
+
+    expect(afterLogout.sessions ?? []).toHaveLength(0)
+
+    // And the revoked token is rejected, exactly like a native logout.
+    await expect(
+      payload.auth({ headers: new Headers({ cookie: `payload-token=${refreshedToken}` }) }),
+    ).resolves.toMatchObject({ user: null })
+  })
+
+  it('returns the same response for unknown and disallowed addresses', async () => {
+    resetSentEmails()
+    await createUser('int-viewer@example.com', 'viewer')
+
+    const request = magicLinkHandler('/auth/magic-link/request')
+    const allowed = await request(makeRequest({ email: 'int-admin@example.com' }))
+    const unknown = await request(makeRequest({ email: 'ghost@example.com' }))
+    const disallowed = await request(makeRequest({ email: 'int-viewer@example.com' }))
+
+    const [allowedBody, unknownBody, disallowedBody] = await Promise.all([
+      allowed.json(),
+      unknown.json(),
+      disallowed.json(),
+    ])
+
+    expect(unknownBody).toEqual(allowedBody)
+    expect(disallowedBody).toEqual(allowedBody)
+    expect(allowed.status).toBe(200)
+
+    // Mail went out for the allowed user only.
+    expect(findLastEmailTo('ghost@example.com')).toBeUndefined()
+    expect(findLastEmailTo('int-viewer@example.com')).toBeUndefined()
+    expect(findLastEmailTo('int-admin@example.com')).toBeDefined()
+  })
+
+  it('rate limits magic link sends in the database', async () => {
+    resetSentEmails()
+    const email = 'int-limited@example.com'
+    await createUser(email, 'admin')
+
+    const limitedOptions = resolveOptions({
+      access: { allowedRoles: ['admin'] },
+      magicLink: { minResponseMs: 0 },
+      rateLimit: { magicLinkRequestPerEmail: { max: 1, windowSeconds: 900 } },
+      serverURL: 'http://localhost:3000',
+    })
+
+    const handler = createMagicLinkEndpoints(limitedOptions).find(
+      (entry) => entry.path === '/auth/magic-link/request',
+    )!.handler
+
+    const first = await handler(makeRequest({ email }))
+    const second = await handler(makeRequest({ email }))
+
+    // The per-address budget answers generically (a 429 would tell an attacker
+    // whether the address exists) but does not send a second mail.
+    expect(first.status).toBe(200)
+    expect(second.status).toBe(200)
+    expect(await second.json()).toEqual(await first.json())
+    expect(findLastEmailTo(email)).toBeDefined()
+
+    for (const address of [email]) {
+      const sent = await payload.find({
+        collection: 'magic-link-tokens',
+        overrideAccess: true,
+        where: { email: { equals: address } },
+      })
+      expect(sent.docs).toHaveLength(1)
+    }
+
+    const counters = await payload.find({
+      collection: 'auth-rate-limits',
+      overrideAccess: true,
+    })
+
+    expect(counters.docs.length).toBeGreaterThan(0)
+    // Only hashed buckets are stored — no plaintext addresses.
+    expect(JSON.stringify(counters.docs)).not.toContain(email)
+  })
+
+  it('rate limits per client IP with a 429', async () => {
+    resetSentEmails()
+    const email = 'int-ip-limited@example.com'
+    await createUser(email, 'admin')
+
+    const limitedOptions = resolveOptions({
+      access: { allowedRoles: ['admin'] },
+      magicLink: { minResponseMs: 0 },
+      rateLimit: { magicLinkRequestPerIp: { max: 1, windowSeconds: 900 } },
+      serverURL: 'http://localhost:3000',
+    })
+
+    const handler = createMagicLinkEndpoints(limitedOptions).find(
+      (entry) => entry.path === '/auth/magic-link/request',
+    )!.handler
+
+    const first = await handler(makeRequestFrom({ email }, '10.77.0.1'))
+    const second = await handler(makeRequestFrom({ email }, '10.77.0.1'))
+
+    expect(first.status).toBe(200)
+    expect(second.status).toBe(429)
+  })
+
+  it('does not create accounts for unknown addresses', async () => {
+    const handler = magicLinkHandler('/auth/magic-link/request')
+    const before = await payload.count({ collection: usersSlug })
+
+    await handler(makeRequest({ email: 'brand-new-person@example.com' }))
+
+    const after = await payload.count({ collection: usersSlug })
+    expect(after.totalDocs).toBe(before.totalDocs)
+  })
+})
+
+describe('access rules against a real Payload + MongoDB', () => {
+  function handlerFor(path: string, pluginOptions: ReturnType<typeof resolveOptions>) {
+    const endpoint = createMagicLinkEndpoints(pluginOptions).find((entry) => entry.path === path)
+    if (!endpoint) {
+      throw new Error(`endpoint ${path} not found`)
+    }
+    return endpoint.handler
+  }
+
+  const openOptions = resolveOptions({
+    access: { allowAllExistingUsers: true },
+    magicLink: { minResponseMs: 0 },
+    serverURL: 'http://localhost:3000',
+  })
+
+  it('logs in a user whose role lives in a relationship', async () => {
+    resetSentEmails()
+
+    const role = await payload.create({
+      collection: 'roles',
+      data: { name: 'Administrator', slug: 'int-admin-role' },
+      overrideAccess: true,
+    })
+
+    const email = 'int-rel-role@example.com'
+    await payload.create({
+      collection: usersSlug,
+      data: {
+        email,
+        password: generateUnusablePassword(),
+        // The `role` select stays 'editor' so the plugin's own (dev) config,
+        // which uses `role`, keeps working — this user is admitted by the
+        // relationship role below.
+        role: 'editor',
+        roles: [role.id],
+      },
+      overrideAccess: true,
+    })
+
+    const relationshipOptions = resolveOptions({
+      access: { allowedRoles: ['int-admin-role'], roleFields: ['roles'] },
+      magicLink: { minResponseMs: 0 },
+      serverURL: 'http://localhost:3000',
+    })
+
+    const request = handlerFor('/auth/magic-link/request', relationshipOptions)
+    const response = await request(makeRequestFrom({ email }, '10.77.1.4'))
+
+    expect(response.status).toBe(200)
+    const sent = findLastEmailTo(email)
+    expect(sent).toBeDefined()
+
+    const verify = handlerFor('/auth/magic-link/verify', relationshipOptions)
+    const verifyResponse = await verify(
+      makeRequestFrom({ token: readTokenFromEmail(sent!.html) }, '10.77.1.5'),
+    )
+
+    // The relationship role made it through both the request and the verify
+    // path (the previous implementation locked every relationship-role account
+    // out, because it only understood plain string roles).
+    expect(verifyResponse.status).toBe(200)
+
+    const storedUser = (await payload.db.findOne({
+      collection: usersSlug,
+      where: { email: { equals: email } },
+    })) as unknown as { sessions?: unknown[] }
+
+    expect(storedUser.sessions).toHaveLength(1)
+  })
+
+  it('denies every login while no access rule is configured (secure default)', async () => {
+    resetSentEmails()
+
+    const email = 'int-no-rule@example.com'
+    await createUser(email, 'admin')
+
+    const noRule = resolveOptions({
+      magicLink: { minResponseMs: 0 },
+      serverURL: 'http://localhost:3000',
+    })
+
+    const response = await handlerFor(
+      '/auth/magic-link/request',
+      noRule,
+    )(makeRequestFrom({ email }, '10.77.0.2'))
+
+    expect(response.status).toBe(200)
+    expect(findLastEmailTo(email)).toBeUndefined()
+  })
+
+  it('grants access when allowAllExistingUsers is set explicitly', async () => {
+    resetSentEmails()
+
+    const email = 'int-open@example.com'
+    await createUser(email, 'admin')
+
+    const response = await handlerFor(
+      '/auth/magic-link/request',
+      openOptions,
+    )(makeRequestFrom({ email }, '10.77.0.3'))
+
+    expect(response.status).toBe(200)
+    expect(findLastEmailTo(email)).toBeDefined()
+  })
+
+  it('enforces an async access.isAllowed on the real stack', async () => {
+    resetSentEmails()
+
+    const email = 'int-isallowed@example.com'
+    const userId = await createUser(email, 'admin')
+    await payload.update({
+      id: userId,
+      collection: usersSlug,
+      data: { onboardingComplete: true },
+      overrideAccess: true,
+    })
+
+    const isAllowed = async ({ user }: { user: null | Record<string, unknown> }) =>
+      user?.onboardingComplete === true
+
+    const ruleOptions = resolveOptions({
+      access: { isAllowed: isAllowed as never },
+      magicLink: { minResponseMs: 0 },
+      serverURL: 'http://localhost:3000',
+    })
+
+    const allowed = await handlerFor(
+      '/auth/magic-link/request',
+      ruleOptions,
+    )(makeRequestFrom({ email }, '10.77.0.4'))
+    expect(allowed.status).toBe(200)
+    expect(findLastEmailTo(email)).toBeDefined()
+
+    resetSentEmails()
+    await payload.update({
+      id: userId,
+      collection: usersSlug,
+      data: { onboardingComplete: false },
+      overrideAccess: true,
+    })
+
+    const denied = await handlerFor(
+      '/auth/magic-link/request',
+      ruleOptions,
+    )(makeRequestFrom({ email }, '10.77.0.5'))
+    expect(denied.status).toBe(200)
+    expect(findLastEmailTo(email)).toBeUndefined()
+  })
+
+  it('rejects a magic link whose account email changed after it was issued', async () => {
+    resetSentEmails()
+
+    const email = 'int-email-change@example.com'
+    const userId = await createUser(email, 'admin')
+
+    const request = handlerFor('/auth/magic-link/request', openOptions)
+    await request(makeRequestFrom({ email }, '10.77.0.6'))
+
+    const token = readTokenFromEmail(findLastEmailTo(email)!.html)
+
+    await payload.update({
+      id: userId,
+      collection: usersSlug,
+      data: { email: 'int-email-changed@example.com' },
+      overrideAccess: true,
+    })
+
+    const verify = handlerFor('/auth/magic-link/verify', openOptions)
+    const response = await verify(makeRequestFrom({ token }, '10.77.0.7'))
+
+    expect(response.status).toBe(401)
+  })
+
+  it('leaves the link that was already sent valid when the send budget is exhausted', async () => {
+    resetSentEmails()
+
+    const email = 'int-dos@example.com'
+    await createUser(email, 'admin')
+
+    const limited = resolveOptions({
+      access: { allowedRoles: ['admin'] },
+      magicLink: { minResponseMs: 0 },
+      rateLimit: { magicLinkRequestPerEmail: { max: 1, windowSeconds: 900 } },
+      serverURL: 'http://localhost:3000',
+    })
+
+    const request = handlerFor('/auth/magic-link/request', limited)
+    await request(makeRequestFrom({ email }, '10.77.0.8'))
+    const token = readTokenFromEmail(findLastEmailTo(email)!.html)
+
+    const storedBefore = await payload.find({
+      collection: 'magic-link-tokens',
+      overrideAccess: true,
+      where: { email: { equals: email } },
+    })
+    const originalExpiry = storedBefore.docs[0].expiresAt
+
+    // Second request: no new mail, no extension, but the first link still works.
+    const blocked = await request(makeRequestFrom({ email }, '10.77.0.9'))
+    expect(blocked.status).toBe(200)
+
+    const storedAfter = await payload.find({
+      collection: 'magic-link-tokens',
+      overrideAccess: true,
+      where: { email: { equals: email } },
+    })
+    expect(storedAfter.docs).toHaveLength(1)
+    expect(storedAfter.docs[0].expiresAt).toBe(originalExpiry)
+
+    const verify = handlerFor('/auth/magic-link/verify', limited)
+    const response = await verify(makeRequestFrom({ token }, '10.77.1.1'))
+
+    expect(response.status).toBe(200)
+  })
+
+  it('re-checks the access rules on token refresh and revokes lost sessions', async () => {
+    resetSentEmails()
+
+    const email = 'int-refresh@example.com'
+    const userId = await createUser(email, 'admin')
+
+    const createHandler = createRefreshEndpoints(options).find(
+      (entry) => entry.path === '/auth/refresh',
+    )!.handler
+
+    // Build a session through the magic link flow so the stored `sid` is real.
+    const request = handlerFor('/auth/magic-link/request', options)
+    await request(makeRequestFrom({ email }, '10.77.1.2'))
+    const verify = handlerFor('/auth/magic-link/verify', options)
+    const verifyResponse = await verify(
+      makeRequestFrom({ token: readTokenFromEmail(findLastEmailTo(email)!.html) }, '10.77.1.3'),
+    )
+    expect(verifyResponse.status).toBe(200)
+
+    const stored = (await payload.db.findOne({
+      collection: usersSlug,
+      where: { id: { equals: userId } },
+    })) as unknown as { sessions?: { id: string }[] }
+    const sid = stored.sessions![0].id
+
+    const refreshRequest = (reqUser: Record<string, unknown>) =>
+      ({
+        headers: new Headers({ host: 'localhost:3000', 'x-forwarded-for': '10.42.0.9' }),
+        payload,
+        url: 'http://localhost:3000/api/auth/refresh',
+        user: reqUser,
+      }) as unknown as PayloadRequest
+
+    const refreshUser = { id: userId, _sid: sid, collection: usersSlug, email }
+
+    const allowed = await createHandler(refreshRequest(refreshUser))
+    expect(allowed.status).toBe(200)
+
+    // Role removed in the meantime → refresh refuses and revokes.
+    await payload.update({
+      id: userId,
+      collection: usersSlug,
+      data: { role: 'viewer' },
+      overrideAccess: true,
+    })
+
+    const denied = await createHandler(refreshRequest(refreshUser))
+    expect(denied.status).toBe(401)
+
+    const afterDenial = (await payload.db.findOne({
+      collection: usersSlug,
+      where: { id: { equals: userId } },
+    })) as unknown as { sessions?: unknown[] }
+
+    expect(afterDenial.sessions ?? []).toHaveLength(0)
+  })
+})
+
+describe('an expired magic link is never revived (real MongoDB)', () => {
+  it('stays dead when the attacker exhausts the send budget before the TTL sweep', async () => {
+    resetSentEmails()
+
+    const email = 'int-no-revive@example.com'
+    await createUser(email, 'admin')
+
+    const limited = resolveOptions({
+      access: { allowedRoles: ['admin'] },
+      magicLink: { minResponseMs: 0 },
+      rateLimit: { magicLinkRequestPerEmail: { max: 1, windowSeconds: 900 } },
+      serverURL: 'http://localhost:3000',
+    })
+    const handler = (path: string) =>
+      createMagicLinkEndpoints(limited).find((entry) => entry.path === path)!.handler
+
+    await handler('/auth/magic-link/request')(makeRequestFrom({ email }, '10.78.0.1'))
+    const token = readTokenFromEmail(findLastEmailTo(email)!.html)
+
+    // The MongoDB TTL monitor only runs about once a minute, so an expired
+    // record can still be around when the next request arrives.
+    const expiredAt = new Date(Date.now() - 5_000).toISOString()
+    await payload.db.updateOne({
+      collection: 'magic-link-tokens',
+      data: { expiresAt: expiredAt },
+      returning: false,
+      where: { tokenHash: { equals: hashToken(token) } },
+    })
+
+    const blocked = await handler('/auth/magic-link/request')(
+      makeRequestFrom({ email }, '10.78.0.2'),
+    )
+    expect(blocked.status).toBe(200)
+
+    const stored = await payload.find({
+      collection: 'magic-link-tokens',
+      overrideAccess: true,
+      where: { tokenHash: { equals: hashToken(token) } },
+    })
+    expect(new Date(String(stored.docs[0].expiresAt)).getTime()).toBeLessThan(Date.now())
+
+    const verify = await handler('/auth/magic-link/verify')(makeRequestFrom({ token }, '10.78.0.3'))
+    expect(verify.status).toBe(401)
   })
 })
 
