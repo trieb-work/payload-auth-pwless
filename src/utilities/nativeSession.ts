@@ -8,6 +8,9 @@ import {
 } from 'payload'
 import { addSessionToUser, generatePayloadCookie } from 'payload/shared'
 
+import type { AccessMethod } from '../types'
+
+import { markLoginMethod } from '../hooks/accessGuard'
 import { asCollectionSlug } from './collectionSlug'
 
 export interface NativeSessionUser {
@@ -48,14 +51,31 @@ export interface IssuedNativeSession {
  * Signing with the raw `PAYLOAD_SECRET` (as v0.2.0 did) produces a token that
  * Payload cannot verify — which is why sessions died as soon as the admin
  * tried to refresh them.
+ *
+ * Payload's password-failure lock (`maxLoginAttempts`/`lockTime`) is skipped by
+ * default for these logins (`respectLockout: false`): a passkey assertion or a
+ * single-use magic link is not a password guess, and blocking them would let an
+ * attacker lock a known admin address out of *every* login path with five wrong
+ * passwords. A successful passwordless login clears the lock anyway
+ * (`resetLoginAttempts`).
  */
 export async function issuePayloadSession(args: {
+  /** Login path that issues this session — forwarded to the access guard. */
+  loginMethod?: AccessMethod
   payload: Payload
   req: PayloadRequest
+  /**
+   * Honour Payload's password-failure lock (`maxLoginAttempts`/`lockTime`).
+   * Defaults to `false` for passwordless logins: a passkey assertion or a
+   * single-use magic link is not a password guess, so an attacker must not be
+   * able to lock an account out of every login path by hammering the password
+   * endpoint. A successful passwordless login clears the lock.
+   */
+  respectLockout?: boolean
   userId: number | string
   usersSlug: string
 }): Promise<IssuedNativeSession> {
-  const { payload, req, userId, usersSlug } = args
+  const { loginMethod = 'unknown', payload, req, respectLockout = false, userId, usersSlug } = args
 
   const collectionConfig = payload.collections[asCollectionSlug(usersSlug)]?.config
 
@@ -81,11 +101,18 @@ export async function issuePayloadSession(args: {
   user.collection = collectionConfig.slug
   user._strategy = 'local-jwt'
 
-  checkLoginPermission({
-    loggingInWithUsername: false,
-    req,
-    user: user as never,
-  })
+  if (respectLockout) {
+    checkLoginPermission({
+      loggingInWithUsername: false,
+      req,
+      user: user as never,
+    })
+  }
+
+  // Tell the beforeLogin access guard which path is issuing this session, so
+  // `access.isAllowed` receives the real method (and rules can tell a passkey
+  // login from a password login).
+  markLoginMethod(req, loginMethod)
 
   if (collectionConfig.auth.verify && user._verified === false) {
     throw new Error('User email is not verified')

@@ -110,6 +110,12 @@ export function matchWhere(doc: MockDoc, where: MockWhere | undefined): boolean 
     const operators = condition as Record<string, unknown>
 
     if ('equals' in operators) {
+      // A value that came out of an array traversal matches when any entry
+      // equals the operand (Payload/Mongo dot-notation).
+      if (Array.isArray(value)) {
+        return value.some((entry) => entry === operators.equals)
+      }
+
       return value === operators.equals
     }
 
@@ -138,6 +144,17 @@ export function readPath(doc: Record<string, unknown>, path: string): unknown {
     if (current === null || typeof current !== 'object') {
       return undefined
     }
+
+    // Dot-notation over an array field (MongoDB semantics): the next segment is
+    // applied to every entry, e.g. `socialAccounts.provider`.
+    if (Array.isArray(current)) {
+      return current.map((entry) =>
+        entry && typeof entry === 'object' ?
+          (entry as Record<string, unknown>)[segment]
+        : undefined,
+      )
+    }
+
     return (current as Record<string, unknown>)[segment]
   }, doc)
 }

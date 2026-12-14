@@ -205,11 +205,82 @@ describe('authPlugin config transformation', () => {
     expect(hooks?.afterLogin?.length).toBeGreaterThanOrEqual(1)
   })
 
-  it('guards every login with the access allowlist', () => {
+  it('guards every login with the access rules', () => {
     // Payload's own password login and password-reset flow are gated by the
     // same hook, so an excluded account cannot obtain a session through them.
     const hooks = usersCollection(apply()).hooks
 
     expect(hooks?.beforeLogin?.length).toBeGreaterThanOrEqual(1)
+  })
+
+  it('revokes the sessions of a user whose access-relevant fields change', () => {
+    const hooks = usersCollection(apply()).hooks
+
+    expect(hooks?.afterChange?.length).toBeGreaterThanOrEqual(1)
+  })
+})
+
+describe('startup diagnostics', () => {
+  function mockPayloadWithLogger() {
+    const { payload } = createMockPayload({ dbName: 'not-mongoose' })
+
+    const logger = { error: vi.fn(), info: vi.fn(), warn: vi.fn() }
+    ;(payload as unknown as { logger: unknown }).logger = logger
+
+    return { logger, payload }
+  }
+
+  async function runOnInit(
+    options: Parameters<typeof authPlugin>[0] = {},
+    usersAuth?: Record<string, unknown>,
+  ) {
+    const config = authPlugin({ serverURL: 'https://example.com', ...options })(
+      incomingConfig(usersAuth),
+    ) as Config
+    const { logger, payload } = mockPayloadWithLogger()
+
+    await config.onInit!(payload as never)
+
+    return logger
+  }
+
+  it('logs a loud error while no access rule is configured (secure default)', async () => {
+    const logger = await runOnInit()
+
+    expect(logger.error).toHaveBeenCalledWith(expect.stringContaining('SECURITY'))
+    expect(logger.error.mock.calls[0][0]).toContain('access')
+  })
+
+  it('explains how to opt in to "every existing user"', async () => {
+    const logger = await runOnInit({ access: { allowAllExistingUsers: true } })
+
+    expect(logger.warn).toHaveBeenCalledWith(
+      expect.stringContaining('allowAllExistingUsers is enabled'),
+    )
+  })
+
+  it('does not complain when a rule is configured', async () => {
+    const logger = await runOnInit({ access: { allowedRoles: ['admin'] } })
+
+    expect(logger.error).not.toHaveBeenCalledWith(expect.stringContaining('SECURITY'))
+  })
+
+  it('reports allowed origins that the configured rpID does not cover', async () => {
+    const logger = await runOnInit({
+      access: { allowedRoles: ['admin'] },
+      allowedOrigins: ['https://example.com', 'https://other.test'],
+      rpID: 'example.com',
+    })
+
+    expect(logger.error).toHaveBeenCalledWith(expect.stringContaining('other.test'))
+  })
+
+  it('warns about trusting x-forwarded-for outside Vercel', async () => {
+    const logger = await runOnInit({
+      access: { allowedRoles: ['admin'] },
+      rateLimit: { clientIpHeaders: ['x-forwarded-for'] },
+    })
+
+    expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining('x-forwarded-for'))
   })
 })

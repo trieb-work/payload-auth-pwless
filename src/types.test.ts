@@ -45,10 +45,17 @@ describe('resolveOptions', () => {
     expect(options.webauthn.promptAfterLogin).toBe(true)
     expect(options.rateLimit.enabled).toBe(true)
     expect(options.access).toEqual({
+      allowAllExistingUsers: false,
       allowedDomains: [],
       allowedRoles: [],
-      roleField: 'role',
+      isAllowed: undefined,
+      resolveRoles: undefined,
+      revokeSessionsOnAccessChange: true,
+      roleFields: ['role'],
     })
+    // No access rule configured means deny — the operator has to opt in.
+    expect(options.accountLockout.blockPasswordlessLogins).toBe(false)
+    expect(options.webauthn.registrationMaxSessionAgeSeconds).toBe(600)
   })
 
   it('derives cookie security from the server URL, not NODE_ENV', () => {
@@ -61,10 +68,84 @@ describe('resolveOptions', () => {
   })
 
   it('derives the relying party id from the server URL', () => {
-    expect(resolveOptions({ serverURL: 'https://www.example.com' }).rpID).toBe('www.example.com')
-    expect(resolveOptions({ rpID: 'example.com', serverURL: 'https://www.example.com' }).rpID).toBe(
-      'example.com',
-    )
+    const derived = resolveOptions({ serverURL: 'https://www.example.com' })
+
+    expect(derived.rpID).toBe('www.example.com')
+    // Only a *configured* rpID wins over the request host.
+    expect(derived.rpIDExplicit).toBe(false)
+
+    const configured = resolveOptions({
+      rpID: 'example.com',
+      serverURL: 'https://www.example.com',
+    })
+
+    expect(configured.rpID).toBe('example.com')
+    expect(configured.rpIDExplicit).toBe(true)
+  })
+
+  it('accepts the deprecated roleField as a single-entry roleFields', () => {
+    expect(resolveOptions({ access: { roleField: 'accessLevel' } }).access.roleFields).toEqual([
+      'accessLevel',
+    ])
+  })
+
+  it('normalises allowed origins so a trailing slash cannot defeat the allowlist', () => {
+    expect(
+      resolveOptions({
+        allowedOrigins: ['https://example.com/', 'https://example.com'],
+        serverURL: 'https://example.com',
+      }).allowedOrigins,
+    ).toEqual(['https://example.com'])
+  })
+
+  it('fails closed when no production serverURL is configured', () => {
+    const previous = process.env.NEXT_PUBLIC_SERVER_URL
+    const previousEnv = process.env.NODE_ENV
+    delete process.env.NEXT_PUBLIC_SERVER_URL
+
+    try {
+      // @ts-expect-error NODE_ENV is writable at runtime
+      process.env.NODE_ENV = 'production'
+
+      expect(() => resolveOptions({})).toThrow(/serverURL/)
+      // An explicit value is fine, and so is the env var.
+      expect(resolveOptions({ serverURL: 'https://example.com' }).serverURL).toBe(
+        'https://example.com',
+      )
+
+      process.env.NEXT_PUBLIC_SERVER_URL = 'https://from-env.example.com'
+      expect(resolveOptions({}).serverURL).toBe('https://from-env.example.com')
+    } finally {
+      // @ts-expect-error restore the test environment
+      process.env.NODE_ENV = previousEnv
+      if (previous === undefined) {
+        delete process.env.NEXT_PUBLIC_SERVER_URL
+      } else {
+        process.env.NEXT_PUBLIC_SERVER_URL = previous
+      }
+    }
+  })
+
+  it('picks the Vercel-safe client IP header list automatically', () => {
+    const previous = process.env.VERCEL
+
+    try {
+      delete process.env.VERCEL
+      expect(
+        resolveOptions({ serverURL: 'https://example.com' }).rateLimit.clientIpHeaders,
+      ).toEqual(['x-forwarded-for'])
+
+      process.env.VERCEL = '1'
+      expect(
+        resolveOptions({ serverURL: 'https://example.com' }).rateLimit.clientIpHeaders,
+      ).toEqual(['x-vercel-forwarded-for'])
+    } finally {
+      if (previous === undefined) {
+        delete process.env.VERCEL
+      } else {
+        process.env.VERCEL = previous
+      }
+    }
   })
 
   it('applies the documented rate limit defaults', () => {
@@ -80,7 +161,7 @@ describe('resolveOptions', () => {
       access: {
         allowedDomains: ['example.com'],
         allowedRoles: ['admin'],
-        roleField: 'accessLevel',
+        roleFields: ['accessLevel'],
       },
       enableOAuth: true,
       magicLink: { autoCreateUsers: true },
@@ -91,7 +172,7 @@ describe('resolveOptions', () => {
     })
 
     expect(options.access.allowedRoles).toEqual(['admin'])
-    expect(options.access.roleField).toBe('accessLevel')
+    expect(options.access.roleFields).toEqual(['accessLevel'])
     expect(options.enableOAuth).toBe(true)
     expect(options.magicLink.autoCreateUsers).toBe(true)
     expect(options.rateLimit.enabled).toBe(false)

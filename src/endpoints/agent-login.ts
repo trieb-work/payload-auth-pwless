@@ -95,6 +95,9 @@ export function createAgentLoginEndpoint(options: ResolvedAuthPluginOptions): En
       if (!user) {
         try {
           const data: Record<string, unknown> = {
+            // `userData` first so a misconfiguration cannot replace the
+            // identity or the (random, never disclosed) password.
+            ...(options.agentLogin.userData ?? {}),
             email: agentEmail,
             password: generateUnusablePassword(),
           }
@@ -118,8 +121,10 @@ export function createAgentLoginEndpoint(options: ResolvedAuthPluginOptions): En
       }
 
       const session = await issuePayloadSession({
+        loginMethod: 'agent-login',
         payload,
         req,
+        respectLockout: options.accountLockout.blockPasswordlessLogins,
         userId: String(user.id),
         usersSlug: options.usersSlug,
       })

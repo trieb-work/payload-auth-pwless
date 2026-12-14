@@ -33,17 +33,28 @@ export {
   DEFAULT_ACCESS_TOKEN_LIFETIME,
   DEFAULT_CHALLENGE_TTL_SECONDS,
   DEFAULT_CHALLENGES_COLLECTION_SLUG,
+  DEFAULT_CLIENT_IP_HEADERS,
+  DEFAULT_MAGIC_LINK_MIN_RESPONSE_MS,
   DEFAULT_MAGIC_LINK_TOKENS_COLLECTION_SLUG,
   DEFAULT_MAGIC_LINK_VALIDITY,
   DEFAULT_MAX_PASSKEYS_PER_USER,
   DEFAULT_RATE_LIMITS,
   DEFAULT_RATE_LIMITS_COLLECTION_SLUG,
+  DEFAULT_REGISTRATION_SESSION_MAX_AGE_SECONDS,
+  DEFAULT_ROLE_FIELDS,
   DEFAULT_USERS_COLLECTION_SLUG,
   DEFAULT_WEBAUTHN_COLLECTION_SLUG,
+  MAGIC_LINK_TOKEN_MAX_LIFETIME_MULTIPLIER,
+  normalizeOrigin,
+  normalizeOrigins,
+  resolveDefaultClientIpHeaders,
   resolveOptions,
 } from './types'
 export type {
+  AccessCheckArgs,
   AccessConfig,
+  AccessMethod,
+  AccountLockoutConfig,
   AgentLoginConfig,
   ApplicationContextConfig,
   EmailBrandingConfig,
@@ -59,11 +70,18 @@ export type {
   RateLimitRule,
   ResolvedAuthPluginOptions,
   ResolvedTokenConfig,
+  RoleResolver,
   SocialAccount,
   TokenConfig,
   WebAuthnConfig,
 } from './types'
-export { evaluateAccess, extractUserRoles, isEmailDomainAllowed } from './utilities/access'
+export {
+  evaluateAccess,
+  extractUserRoles,
+  hasAccessRule,
+  isEmailDomainAllowed,
+  resolveUserRoles,
+} from './utilities/access'
 export { magicLinkCopy, passkeyAddedCopy } from './utilities/emailMessages'
 export {
   buildMagicLinkEmail,
@@ -73,6 +91,7 @@ export {
   resolveEmailFrom,
 } from './utilities/emailTemplates'
 export { getClientIdentifier, getClientIp } from './utilities/getClientIp'
+export { magicLinkTokenLifetime } from './utilities/magicLinkTokens'
 export {
   issuePayloadSession,
   revokeAllPayloadSessions,
@@ -80,6 +99,7 @@ export {
 } from './utilities/nativeSession'
 export { consumeRateLimit, hashRateLimitKey } from './utilities/rateLimiter'
 export { buildMagicLinkUrl, resolveTrustedOrigin } from './utilities/requestOrigin'
+export { checkSessionFreshness, sessionAgeSeconds } from './utilities/sessionFreshness'
 export { hashToken, signMagicLinkToken, verifyMagicLinkToken } from './utilities/tokens'
 export { ensureTtlIndexes } from './utilities/ttlIndexes'
 export { consumeChallenge, createChallenge } from './utilities/webauthnChallenges'
@@ -91,4 +111,8 @@ export {
   toBase64Url,
   toWebAuthnUserHandle,
 } from './utilities/webauthnHelpers'
-export { resolveWebAuthnRP } from './utilities/webauthnRP'
+export {
+  findRpIDOriginMismatches,
+  isHostWithinRpID,
+  resolveWebAuthnRP,
+} from './utilities/webauthnRP'

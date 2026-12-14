@@ -73,6 +73,23 @@ const buildConfigWithMemoryDB = async () => {
             ],
             saveToJWT: true,
           },
+          // Sparrer-style roles: a relationship to a separate `roles`
+          // collection. Used by the integration test that proves
+          // `access.allowedRoles` works with populated/relationship roles.
+          {
+            name: 'roles',
+            type: 'relationship',
+            hasMany: true,
+            relationTo: 'roles',
+          },
+        ],
+      },
+      {
+        slug: 'roles',
+        admin: { useAsTitle: 'name' },
+        fields: [
+          { name: 'name', type: 'text', required: true },
+          { name: 'slug', type: 'text', index: true, required: true, unique: true },
         ],
       },
       {
@@ -114,6 +131,9 @@ const buildConfigWithMemoryDB = async () => {
           // hostnames, so this never carries risk outside the zero-config
           // dev/e2e sandbox. Override it with AGENT_AUTO_LOGIN_SECRET.
           secret: process.env.AGENT_AUTO_LOGIN_SECRET || 'dev-agent-login-secret',
+          // The access rule below only admits admin/editor, so the auto-created
+          // agent account has to carry a role that passes it.
+          userData: { role: 'admin' },
         },
         contexts: {
           app: {

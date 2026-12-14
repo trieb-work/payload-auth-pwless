@@ -163,3 +163,57 @@ describe('session revocation', () => {
     expect(store.users[0].sessions).toEqual([])
   })
 })
+
+describe('password-failure lockout does not block passwordless logins', () => {
+  /** Locks the stored user the way five failed password logins would. */
+  function lockUser(store: ReturnType<typeof setup>['store']) {
+    store.users[0].lockUntil = new Date(Date.now() + 10 * 60 * 1000).toISOString()
+    store.users[0].loginAttempts = 5
+  }
+
+  it('issues a session although the account is locked, and clears the lock', async () => {
+    // Payload's lock exists to stop password guessing. Blocking passkey and
+    // magic link logins with it would let an attacker lock a known admin out of
+    // every login path with five wrong passwords.
+    const { payload, req, store } = setup()
+    lockUser(store)
+
+    const session = await issue(payload, req)
+
+    expect(session.token.length).toBeGreaterThan(0)
+    expect(store.users[0].loginAttempts).toBe(0)
+    expect(store.users[0].lockUntil ?? null).toBeNull()
+  })
+
+  it('can be made to honour the lock again (opt-in)', async () => {
+    const { payload, req, store } = setup()
+    lockUser(store)
+
+    await expect(
+      issuePayloadSession({
+        payload: payload as never,
+        req: req as never,
+        respectLockout: true,
+        userId: USER_ID,
+        usersSlug: 'users',
+      }),
+    ).rejects.toThrow()
+  })
+
+  it('tags the request context with the login method for the access guard', async () => {
+    const { payload, req } = setup()
+
+    const session = await issuePayloadSession({
+      loginMethod: 'passkey-login',
+      payload: payload as never,
+      req: req as never,
+      userId: USER_ID,
+      usersSlug: 'users',
+    })
+
+    expect(session.token.length).toBeGreaterThan(0)
+    expect((req as unknown as { context?: Record<string, unknown> }).context).toMatchObject({
+      pwlessAuthMethod: 'passkey-login',
+    })
+  })
+})

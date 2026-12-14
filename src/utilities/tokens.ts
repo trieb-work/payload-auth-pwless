@@ -45,15 +45,22 @@ export interface MagicLinkTokenClaims extends JWTPayload {
 
 /**
  * Signs a short-lived, single-use magic link token.
+ *
+ * The JWT's own `exp` is only the outer bound; the *authoritative* validity is
+ * the `expiresAt` of the hashed database record, which is checked atomically on
+ * every verification. `expirationSeconds` is therefore set higher than
+ * `validitySeconds` (see `MAGIC_LINK_TOKEN_MAX_LIFETIME_MULTIPLIER`) — that
+ * headroom is what allows the stored `expiresAt` to be refreshed for the last
+ * link that was actually sent when a request is rate limited per address.
  */
 export async function signMagicLinkToken(
   claims: {
     applicationContext?: string
     email: string
   },
-  options: { secret?: string; validitySeconds?: number } = {},
+  options: { expirationSeconds?: number; secret?: string; validitySeconds?: number } = {},
 ): Promise<string> {
-  const { secret, validitySeconds = 900 } = options
+  const { expirationSeconds, secret, validitySeconds = 900 } = options
 
   const jti = randomBytes(16).toString('hex')
 
@@ -65,7 +72,7 @@ export async function signMagicLinkToken(
     .setProtectedHeader({ alg: 'HS256', typ: 'JWT' })
     .setIssuedAt()
     .setJti(jti)
-    .setExpirationTime(`${validitySeconds}s`)
+    .setExpirationTime(`${expirationSeconds ?? validitySeconds}s`)
     .sign(getPurposeKey('magic-link', secret))
 }
 

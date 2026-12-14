@@ -93,8 +93,17 @@ export function getOnboardingPath(
  * Only allows same-origin, path-relative redirects: must start with a
  * single `/` and must not be protocol-relative (`//host/...`) or contain a
  * backslash (some browsers treat `/\evil.com` as protocol-relative).
+ *
+ * Control characters are rejected as well: browsers *strip* tab/CR/LF from a
+ * URL, so `/\t/evil.com` would otherwise be parsed as `//evil.com` and leave
+ * the site.
  */
 export function isSafeRedirectPath(path: string): boolean {
+  // eslint-disable-next-line no-control-regex -- rejecting control characters is the point
+  if (/[\u0000-\u001f\u007f]/.test(path)) {
+    return false
+  }
+
   return path.startsWith('/') && !path.startsWith('//') && !path.includes('\\')
 }
 

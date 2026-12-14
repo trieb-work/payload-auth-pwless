@@ -425,10 +425,43 @@ export function createOAuthEndpoints(options: ResolvedAuthPluginOptions): Endpoi
           }
 
           if (!user) {
+            // Creating an account needs a *verified* address. Facebook does not
+            // return `email_verified` at all, so a Facebook signup can never
+            // create an account by itself; it can still log in to an account
+            // that is already linked to that provider identity.
+            if (!profile.emailVerified) {
+              payload.logger.warn(
+                { email: normalizedEmail, provider },
+                'OAuth auto-create rejected: provider email is not verified',
+              )
+              return failureRedirect(req, 'email_unverified')
+            }
+
             if (!options.oauth.autoCreateUsers) {
               payload.logger.warn(
                 { email: normalizedEmail, provider },
                 'OAuth login for unknown user rejected (autoCreateUsers disabled)',
+              )
+              return failureRedirect(req, 'not_allowed')
+            }
+
+            // Access rules run *before* the account is created: a domain
+            // allowlist or an `isAllowed` callback must be able to refuse an
+            // address without leaving a provisioned account behind.
+            const prospective = await evaluateAccess({
+              context: stateData.appContext,
+              email: normalizedEmail,
+              method: 'oauth',
+              options,
+              payload,
+              req,
+              user: { email: normalizedEmail },
+            })
+
+            if (!prospective.allowed) {
+              payload.logger.warn(
+                { email: normalizedEmail, provider, reason: prospective.reason },
+                'OAuth account creation denied by access rules',
               )
               return failureRedirect(req, 'not_allowed')
             }
@@ -454,9 +487,13 @@ export function createOAuthEndpoints(options: ResolvedAuthPluginOptions): Endpoi
           }
 
           // Access rules apply to OAuth logins as well.
-          const decision = evaluateAccess({
+          const decision = await evaluateAccess({
+            context: stateData.appContext,
             email: normalizedEmail,
+            method: 'oauth',
             options,
+            payload,
+            req,
             user: user as unknown as Record<string, unknown>,
           })
 
@@ -484,8 +521,10 @@ export function createOAuthEndpoints(options: ResolvedAuthPluginOptions): Endpoi
           }
 
           const session = await issuePayloadSession({
+            loginMethod: 'oauth',
             payload,
             req,
+            respectLockout: options.accountLockout.blockPasswordlessLogins,
             userId: String(user.id),
             usersSlug: options.usersSlug,
           })

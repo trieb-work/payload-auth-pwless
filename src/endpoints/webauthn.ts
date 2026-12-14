@@ -25,10 +25,15 @@ import {
   resolveEmailFrom,
 } from '../utilities/emailTemplates'
 import { getClientIdentifier, getClientIp } from '../utilities/getClientIp'
-import { isLoginAllowedForUser, resolveRequestLanguage } from '../utilities/loginGuard'
+import {
+  isLoginAllowedForUser,
+  loadUserForAccessCheck,
+  resolveRequestLanguage,
+} from '../utilities/loginGuard'
 import { asLoosePayload, type LooseDoc } from '../utilities/loosePayload'
 import { issuePayloadSession } from '../utilities/nativeSession'
 import { consumeRateLimit, rateLimitHeaders } from '../utilities/rateLimiter'
+import { checkSessionFreshness } from '../utilities/sessionFreshness'
 import { consumeChallenge, createChallenge, deleteChallenge } from '../utilities/webauthnChallenges'
 import {
   DEFAULT_PASSKEY_NAME,
@@ -155,6 +160,45 @@ export function createWebAuthnEndpoints(
     return result.totalDocs
   }
 
+  /**
+   * Step-up guard for passkey registration.
+   *
+   * A passkey is a permanent credential: it outlives the session, the logout
+   * and the password. Adding one therefore requires a *recent* authentication
+   * (default: session younger than `webauthn.registrationMaxSessionAgeSeconds`,
+   * 10 minutes), so a stolen session cookie cannot be turned into permanent
+   * access. Returns a response when re-authentication is required.
+   */
+  async function requireRecentAuthentication(
+    req: PayloadRequest,
+    userId: string,
+  ): Promise<null | Response> {
+    const freshness = await checkSessionFreshness({
+      maxAgeSeconds: options.webauthn.registrationMaxSessionAgeSeconds,
+      payload: req.payload,
+      req,
+      userId,
+      usersSlug: options.usersSlug,
+    })
+
+    if (freshness.fresh) {
+      return null
+    }
+
+    req.payload.logger.warn(
+      { ageSeconds: freshness.ageSeconds, reason: freshness.reason, userId },
+      'Passkey registration requires a recent authentication',
+    )
+
+    return authJson(
+      {
+        code: 'reauth_required',
+        error: 'Please sign in again before adding a passkey.',
+      },
+      { status: 401 },
+    )
+  }
+
   return [
     // === Registration Options (authenticated) ===
     {
@@ -171,6 +215,12 @@ export function createWebAuthnEndpoints(
         }
 
         const userId = String(user.id)
+
+        // A passkey is permanent: require a fresh authentication first.
+        const reauth = await requireRecentAuthentication(req, userId)
+        if (reauth) {
+          return reauth
+        }
 
         const registerLimit = await consumeRateLimit({
           collection: options.rateLimitSlug,
@@ -193,13 +243,18 @@ export function createWebAuthnEndpoints(
           const freshUser = await asLoosePayload(payload).findByID({
             id: userId,
             collection: options.usersSlug,
-            depth: 0,
+            depth: 1,
           })
 
-          // Only existing users with an allowed role may add a passkey.
-          const access = isLoginAllowedForUser({
+          // Only existing users that pass the access rules may add a passkey.
+          // `depth: 1` populates relationship roles (e.g. `roles` → `roles`) so
+          // `allowedRoles`/`isAllowed` can see them.
+          const access = await isLoginAllowedForUser({
             email: String(freshUser.email),
+            method: 'passkey-register',
             options,
+            payload,
+            req,
             user: freshUser as unknown as Record<string, unknown>,
           })
 
@@ -304,6 +359,13 @@ export function createWebAuthnEndpoints(
         }
 
         const userId = String(user.id)
+
+        // The session may have aged past the step-up window between
+        // `register-options` and this call, so the check is repeated here.
+        const reauth = await requireRecentAuthentication(req, userId)
+        if (reauth) {
+          return reauth
+        }
 
         // Consume first: a challenge is single-use even when the attestation
         // later fails verification.
@@ -749,6 +811,19 @@ export function createWebAuthnEndpoints(
 
           const ownerId = String(owner.id)
 
+          // The credential's `user` field is only populated *one* level deep, so
+          // a relationship role on the user (`roles` → `roles`) would still be a
+          // raw id here. Re-read the account from the users collection to give
+          // the access rules the same populated document every other login path
+          // uses.
+          const accessUser =
+            (await loadUserForAccessCheck({
+              payload,
+              req,
+              userId: ownerId,
+              usersSlug: options.usersSlug,
+            })) ?? (owner as unknown as Record<string, unknown>)
+
           // The user handle in the assertion must match the credential owner,
           // which also catches credentials that were moved between accounts.
           const presentedUserHandle = assertion.response?.userHandle
@@ -774,11 +849,15 @@ export function createWebAuthnEndpoints(
           }
 
           // Access rules apply to passkey logins too: the passkey may belong to
-          // a user who lost the role that granted access.
-          const access = isLoginAllowedForUser({
-            email: String(owner.email),
+          // a user who lost the role that granted access, or `isAllowed` may
+          // refuse this login path specifically.
+          const access = await isLoginAllowedForUser({
+            email: String(accessUser.email ?? owner.email),
+            method: 'passkey-login',
             options,
-            user: owner as unknown as Record<string, unknown>,
+            payload,
+            req,
+            user: accessUser,
           })
 
           if (!access.allowed) {
@@ -801,15 +880,17 @@ export function createWebAuthnEndpoints(
           })
 
           const session = await issuePayloadSession({
+            loginMethod: 'passkey-login',
             payload,
             req,
+            respectLockout: options.accountLockout.blockPasswordlessLogins,
             userId: ownerId,
             usersSlug: options.usersSlug,
           })
 
           const needsOnboarding =
             options.enableOnboarding &&
-            (!owner.firstName || !owner.lastName || !owner.onboardingComplete)
+            (!accessUser.firstName || !accessUser.lastName || !accessUser.onboardingComplete)
 
           payload.logger.info(
             { clientIp: getClientIp(req, clientIpOptions), userId: ownerId },
@@ -819,7 +900,7 @@ export function createWebAuthnEndpoints(
           return authJson(
             {
               needsOnboarding,
-              user: { id: ownerId, email: owner.email },
+              user: { id: ownerId, email: accessUser.email ?? owner.email },
               verified: true,
             },
             { cookies: [session.cookie, consumedCookie()], status: 200 },

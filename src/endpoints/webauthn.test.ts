@@ -36,7 +36,11 @@ afterAll(() => {
 })
 
 const SERVER_URL = 'http://localhost:3006'
-const baseOptions = resolveOptions({ serverURL: SERVER_URL })
+// Tests opt in to "any existing user" explicitly: the plugin default is deny.
+const baseOptions = resolveOptions({
+  access: { allowAllExistingUsers: true },
+  serverURL: SERVER_URL,
+})
 
 function endpoints(options = baseOptions) {
   const created = createWebAuthnEndpoints(options, 'webauthn-credentials')
@@ -60,7 +64,18 @@ interface Harness {
   user: Record<string, unknown>
 }
 
-function harness(args: { role?: string; users?: MockDoc[] } = {}): Harness {
+/** A stored Payload session, as `addSessionToUser` writes it. */
+function session(ageSeconds = 0, id = 'session-1') {
+  return {
+    id,
+    createdAt: new Date(Date.now() - ageSeconds * 1000).toISOString(),
+    expiresAt: new Date(Date.now() + 7200_000).toISOString(),
+  }
+}
+
+function harness(
+  args: { role?: string; sessionAgeSeconds?: number; users?: MockDoc[] } = {},
+): Harness {
   const { payload, store } = createMockPayload()
   const sendEmail = vi.fn().mockResolvedValue(undefined)
   ;(payload as unknown as { sendEmail: unknown }).sendEmail = sendEmail
@@ -69,11 +84,15 @@ function harness(args: { role?: string; users?: MockDoc[] } = {}): Harness {
     // Payload sets `collection` on every authenticated user; the plugin checks
     // it to avoid cross-collection id confusion.
     id: 'user-1',
+    // Set by Payload's JWT strategy from the token's `sid`.
     name: 'Sabine Staff',
+    _sid: 'session-1',
     collection: 'users',
     email: 'staff@example.com',
     firstName: 'Sabine',
     role: args.role ?? 'admin',
+    // Passkey registration requires a recent authentication.
+    sessions: [session(args.sessionAgeSeconds ?? 0)],
   }
 
   store.users.push(user, ...(args.users ?? []))
@@ -103,6 +122,16 @@ function request(
     routeParams: args.routeParams,
     url: args.url,
   })
+}
+
+/**
+ * Sessions that were created by the code under test — the seeded step-up
+ * session is not a login.
+ */
+function loginSessions(h: Harness): { id: string }[] {
+  return ((h.store.users[0].sessions ?? []) as { id: string }[]).filter(
+    (entry) => entry.id !== 'session-1',
+  )
 }
 
 function challengeCookieId(response: Response): string {
@@ -215,7 +244,11 @@ describe('passkey registration', () => {
   })
 
   it('refuses to create more passkeys than the configured maximum', async () => {
-    const options = resolveOptions({ serverURL: SERVER_URL, webauthn: { maxPerUser: 1 } })
+    const options = resolveOptions({
+      access: { allowAllExistingUsers: true },
+      serverURL: SERVER_URL,
+      webauthn: { maxPerUser: 1 },
+    })
     const h = harness()
     h.store['webauthn-credentials'].push({ id: 'cred-1', credentialID: 'existing', user: 'user-1' })
 
@@ -275,7 +308,15 @@ describe('passkey registration verification', () => {
   })
 
   it("rejects a challenge that belongs to another user's session", async () => {
-    const h = harness()
+    const other = {
+      id: 'user-2',
+      _sid: 'session-2',
+      collection: 'users',
+      email: 'other@example.com',
+      role: 'admin',
+      sessions: [session(0, 'session-2')],
+    }
+    const h = harness({ users: [other as MockDoc] })
     const handlers = endpoints()
 
     const optionsResponse = await handlers.registerOptions(request(h))
@@ -286,7 +327,7 @@ describe('passkey registration verification', () => {
       request(h, {
         body: { response: { id: 'credential-1' } },
         headers: challengeHeaders(challengeId),
-        user: { id: 'user-2', collection: 'users', email: 'other@example.com', role: 'admin' },
+        user: other,
       }),
     )
 
@@ -428,8 +469,7 @@ describe('passkey authentication', () => {
       .find((entry) => entry.startsWith('payload-token='))
     expect(cookie).toContain('HttpOnly')
 
-    const sessions = h.store.users[0].sessions as { id: string }[]
-    expect(sessions).toHaveLength(1)
+    expect(loginSessions(h)).toHaveLength(1)
     expect(h.store['webauthn-credentials'][0].counter).toBe(1)
   })
 
@@ -450,8 +490,7 @@ describe('passkey authentication', () => {
 
     expect(first.status).toBe(200)
     expect(replay.status).toBe(401)
-    const sessions = h.store.users[0].sessions as { id: string }[]
-    expect(sessions).toHaveLength(1)
+    expect(loginSessions(h)).toHaveLength(1)
   })
 
   it('rejects a non-increasing signature counter (cloned credential)', async () => {
@@ -483,7 +522,7 @@ describe('passkey authentication', () => {
 
     expect(response.status).toBe(401)
     expect(h.store['webauthn-credentials'][0].counter).toBe(7)
-    expect(h.store.users[0].sessions ?? []).toHaveLength(0)
+    expect(loginSessions(h)).toHaveLength(0)
   })
 
   it('rejects an assertion whose userHandle belongs to another account', async () => {
@@ -506,7 +545,7 @@ describe('passkey authentication', () => {
     )
 
     expect(response.status).toBe(401)
-    expect(h.store.users[0].sessions ?? []).toHaveLength(0)
+    expect(loginSessions(h)).toHaveLength(0)
   })
 
   it('accepts an assertion whose userHandle matches the credential owner', async () => {
@@ -550,7 +589,7 @@ describe('passkey authentication', () => {
     )
 
     expect(response.status).toBe(401)
-    expect(h.store.users[0].sessions ?? []).toHaveLength(0)
+    expect(loginSessions(h)).toHaveLength(0)
   })
 
   it('returns the same generic error for unknown credentials', async () => {
@@ -640,5 +679,185 @@ describe('passkey management', () => {
 
     expect(response.status).toBe(200)
     expect(h.store['webauthn-credentials'][0].deviceName).toBe('Büro-PC')
+  })
+})
+
+describe('passkey registration step-up (recent authentication)', () => {
+  it('refuses to register when the session is older than the configured window', async () => {
+    const options = resolveOptions({
+      access: { allowAllExistingUsers: true },
+      serverURL: SERVER_URL,
+      webauthn: { registrationMaxSessionAgeSeconds: 600 },
+    })
+    // 11 minutes old: an attacker with a stolen cookie must re-authenticate.
+    const h = harness({ sessionAgeSeconds: 11 * 60 })
+    const handlers = endpoints(options)
+
+    const response = await handlers.registerOptions(request(h))
+
+    expect(response.status).toBe(401)
+    expect(await response.json()).toEqual(expect.objectContaining({ code: 'reauth_required' }))
+    expect(generateRegistrationOptions).not.toHaveBeenCalled()
+    expect(h.store['webauthn-challenges']).toHaveLength(0)
+  })
+
+  it('re-checks the window on register-verify as well', async () => {
+    const options = resolveOptions({
+      access: { allowAllExistingUsers: true },
+      serverURL: SERVER_URL,
+      webauthn: { registrationMaxSessionAgeSeconds: 600 },
+    })
+    const h = harness()
+    const handlers = endpoints(options)
+
+    const optionsResponse = await handlers.registerOptions(request(h))
+    const challengeId = challengeCookieId(optionsResponse)
+
+    // The ceremony took too long / the session aged out in between.
+    ;(h.user.sessions as { createdAt: string }[])[0].createdAt = new Date(
+      Date.now() - 11 * 60 * 1000,
+    ).toISOString()
+
+    const response = await handlers.registerVerify(
+      request(h, {
+        body: { response: { id: 'credential-1' } },
+        headers: challengeHeaders(challengeId),
+      }),
+    )
+
+    expect(response.status).toBe(401)
+    expect(h.store['webauthn-credentials']).toHaveLength(0)
+  })
+
+  it('accepts a session inside the window and can be switched off explicitly', async () => {
+    const h = harness({ sessionAgeSeconds: 5 * 60 })
+    const handlers = endpoints(
+      resolveOptions({
+        access: { allowAllExistingUsers: true },
+        serverURL: SERVER_URL,
+        webauthn: { registrationMaxSessionAgeSeconds: 600 },
+      }),
+    )
+
+    expect((await handlers.registerOptions(request(h))).status).toBe(200)
+
+    const disabled = endpoints(
+      resolveOptions({
+        access: { allowAllExistingUsers: true },
+        serverURL: SERVER_URL,
+        webauthn: { registrationMaxSessionAgeSeconds: 0 },
+      }),
+    )
+    const stale = harness({ sessionAgeSeconds: 24 * 60 * 60 })
+
+    expect((await disabled.registerOptions(request(stale))).status).toBe(200)
+  })
+
+  it('treats a missing session id as not fresh (fail closed)', async () => {
+    const h = harness()
+    delete (h.user as { _sid?: string })._sid
+    const handlers = endpoints()
+
+    const response = await handlers.registerOptions(request(h))
+
+    expect(response.status).toBe(401)
+    expect(await response.json()).toEqual(expect.objectContaining({ code: 'reauth_required' }))
+  })
+})
+
+describe('passkey login access rules', () => {
+  function seedCredential(h: Harness) {
+    h.store['webauthn-credentials'].push({
+      id: 'cred-1',
+      counter: 0,
+      credentialID: 'credential-1',
+      publicKey: Buffer.from([1, 2, 3]).toString('base64url'),
+      user: 'user-1',
+    })
+  }
+
+  it('enforces an async access.isAllowed on passkey login', async () => {
+    const isAllowed = vi.fn().mockResolvedValue(false)
+    const options = resolveOptions({
+      access: { isAllowed },
+      serverURL: SERVER_URL,
+    })
+    const h = harness()
+    const handlers = endpoints(options)
+    seedCredential(h)
+
+    const optionsResponse = await handlers.authenticateOptions(request(h, { user: null }))
+    const challengeId = challengeCookieId(optionsResponse)
+
+    const response = await handlers.authenticateVerify(
+      request(h, {
+        body: { response: { id: 'credential-1' } },
+        headers: challengeHeaders(challengeId),
+        user: null,
+      }),
+    )
+
+    expect(response.status).toBe(401)
+    expect(isAllowed).toHaveBeenCalledWith(
+      expect.objectContaining({ email: 'staff@example.com', method: 'passkey-login' }),
+    )
+    expect(loginSessions(h)).toHaveLength(0)
+  })
+
+  it('allows a passkey login for a user with a relationship role', async () => {
+    const options = resolveOptions({
+      access: { allowedRoles: ['admin'], roleFields: ['roles'] },
+      serverURL: SERVER_URL,
+    })
+    const h = harness()
+    h.store.users[0].roles = [{ id: 'role-1', name: 'Administrator', slug: 'admin' }]
+    // The credential's populated `user` field only reaches one level deep, so
+    // its `roles` are raw ids — the plugin must re-read the account before
+    // applying the rules (otherwise a valid role would look like an unknown id).
+    h.store['webauthn-credentials'].push({
+      id: 'cred-1',
+      counter: 0,
+      credentialID: 'credential-1',
+      publicKey: Buffer.from([1, 2, 3]).toString('base64url'),
+      user: { id: 'user-1', email: 'staff@example.com', roles: ['role-1'] },
+    })
+    const handlers = endpoints(options)
+
+    const optionsResponse = await handlers.authenticateOptions(request(h, { user: null }))
+    const challengeId = challengeCookieId(optionsResponse)
+
+    const response = await handlers.authenticateVerify(
+      request(h, {
+        body: { response: { id: 'credential-1' } },
+        headers: challengeHeaders(challengeId),
+        user: null,
+      }),
+    )
+
+    expect(response.status).toBe(200)
+  })
+
+  it('requires the recent-authentication window only for registration, not login', async () => {
+    const options = resolveOptions({
+      access: { allowAllExistingUsers: true },
+      serverURL: SERVER_URL,
+      webauthn: { registrationMaxSessionAgeSeconds: 1 },
+    })
+    const h = harness({ sessionAgeSeconds: 3600 })
+    const handlers = endpoints(options)
+    seedCredential(h)
+
+    const optionsResponse = await handlers.authenticateOptions(request(h, { user: null }))
+    const challengeId = challengeCookieId(optionsResponse)
+
+    const response = await handlers.authenticateVerify(
+      request(h, {
+        body: { response: { id: 'credential-1' } },
+        headers: challengeHeaders(challengeId),
+        user: null,
+      }),
+    )
+
+    expect(response.status).toBe(200)
   })
 })

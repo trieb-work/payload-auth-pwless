@@ -15,6 +15,7 @@ import {
   resolveRequestLanguage,
 } from '../utilities/loginGuard'
 import { asLoosePayload } from '../utilities/loosePayload'
+import { magicLinkTokenLifetime, refreshNewestPendingMagicLink } from '../utilities/magicLinkTokens'
 import { issuePayloadSession } from '../utilities/nativeSession'
 import { consumeRateLimit, hashRateLimitKey, rateLimitHeaders } from '../utilities/rateLimiter'
 import { buildMagicLinkUrl } from '../utilities/requestOrigin'
@@ -46,6 +47,10 @@ function emailReference(email: string): string {
   return hashRateLimitKey(email).slice(0, 12)
 }
 
+function normalizeEmail(value: unknown): string {
+  return typeof value === 'string' ? value.toLowerCase().trim() : ''
+}
+
 /**
  * Creates the magic link endpoints:
  * - POST /api/auth/magic-link/request — emails a single-use login link
@@ -67,7 +72,8 @@ export function createMagicLinkEndpoints(options: ResolvedAuthPluginOptions): En
         // Every generic outcome goes through the same floor: the email
         // round-trip makes the allowed path measurably slower, and answering
         // both paths no earlier than the floor hides that difference for
-        // providers that answer quickly (see `magicLink.minResponseMs`).
+        // providers that answer faster than the floor (see
+        // `magicLink.minResponseMs`, default 1200 ms).
         const finish = async (): Promise<Response> => {
           await applyResponseFloor(startedAt, options.magicLink.minResponseMs)
           return authJson(GENERIC_MAGIC_LINK_RESPONSE)
@@ -122,29 +128,6 @@ export function createMagicLinkEndpoints(options: ResolvedAuthPluginOptions): En
           applicationContext = sanitizeString(rawContext)
         }
 
-        // Per-address limit. Applied to unknown addresses too, so the limiter
-        // itself is not an existence oracle.
-        const emailLimit = await consumeRateLimit({
-          collection: options.rateLimitSlug,
-          enabled: options.rateLimit.enabled,
-          identifier: `magic-link:request:email:${email}`,
-          max: options.rateLimit.magicLinkRequestPerEmail.max,
-          payload,
-          req,
-          windowSeconds: options.rateLimit.magicLinkRequestPerEmail.windowSeconds,
-        })
-
-        if (!emailLimit.allowed) {
-          payload.logger.warn(
-            { emailRef: emailReference(email) },
-            'Magic link request rate limited (per address)',
-          )
-          return authJson(
-            { error: 'Too many requests. Please try again later.' },
-            { headers: rateLimitHeaders(emailLimit), status: 429 },
-          )
-        }
-
         try {
           const lookup = await resolveMagicLinkUser({
             context: applicationContext,
@@ -173,11 +156,47 @@ export function createMagicLinkEndpoints(options: ResolvedAuthPluginOptions): En
           const user = lookup.user
           const userId = String(user.id)
 
+          // Per-address send budget. Counted *only* here — after the access
+          // rules decided that a link would go out — so an attacker cannot
+          // exhaust the bucket of an unknown or disallowed address. Hitting the
+          // limit never answers 429 (that would be an existence oracle): the
+          // reply stays generic, no mail is sent, and the link that was
+          // delivered last is kept usable.
+          const emailLimit = await consumeRateLimit({
+            collection: options.rateLimitSlug,
+            enabled: options.rateLimit.enabled,
+            identifier: `magic-link:send:email:${email}`,
+            max: options.rateLimit.magicLinkRequestPerEmail.max,
+            payload,
+            req,
+            windowSeconds: options.rateLimit.magicLinkRequestPerEmail.windowSeconds,
+          })
+
+          if (!emailLimit.allowed) {
+            payload.logger.warn(
+              { emailRef: emailReference(email), userId },
+              'Magic link send budget exhausted — keeping the previous link valid',
+            )
+
+            await refreshNewestPendingMagicLink({
+              collection: options.magicLinkTokensSlug,
+              email: String(user.email),
+              options,
+              payload,
+              req,
+            })
+
+            return await finish()
+          }
+
+          const { maxLifetimeSeconds, validitySeconds } = magicLinkTokenLifetime(options)
+
           const token = await signMagicLinkToken(
             { applicationContext, email: String(user.email) },
             {
+              expirationSeconds: maxLifetimeSeconds,
               secret: payload.secret,
-              validitySeconds: options.tokens.magicLinkValidity,
+              validitySeconds,
             },
           )
 
@@ -188,9 +207,7 @@ export function createMagicLinkEndpoints(options: ResolvedAuthPluginOptions): En
             data: {
               ...(applicationContext ? { applicationContext } : {}),
               email: String(user.email),
-              expiresAt: new Date(
-                Date.now() + options.tokens.magicLinkValidity * 1000,
-              ).toISOString(),
+              expiresAt: new Date(Date.now() + validitySeconds * 1000).toISOString(),
               tokenHash: hashToken(token),
               user: userId,
             },
@@ -292,6 +309,7 @@ export function createMagicLinkEndpoints(options: ResolvedAuthPluginOptions): En
           })
 
           const record = consumed as {
+            applicationContext?: string
             email?: string
             user?: { id: number | string } | number | string
           } | null
@@ -314,13 +332,34 @@ export function createMagicLinkEndpoints(options: ResolvedAuthPluginOptions): En
             id: userId,
             collection: options.usersSlug,
             depth: 1,
+            overrideAccess: true,
             req,
           })
 
-          // Access rules may have changed between request and click.
-          const access = isLoginAllowedForUser({
-            email: String(user.email),
+          const currentEmail = normalizeEmail(user.email)
+
+          // The address on the token must still be the address of the account.
+          // Otherwise a link that was emailed to an address the account no
+          // longer owns (e.g. after the address was changed following a
+          // compromise) would still burn a session for it.
+          if (!currentEmail || currentEmail !== normalizeEmail(record.email)) {
+            payload.logger.warn(
+              { emailRef: emailReference(normalizeEmail(record.email)), userId },
+              'Magic link rejected: the account email changed since the link was issued',
+            )
+            return authJson(GENERIC_MAGIC_LINK_ERROR, { status: 401 })
+          }
+
+          // Access rules may have changed between request and click. This runs
+          // the full rule set (`allowedRoles`, `allowedDomains`, `isAllowed`).
+          const access = await isLoginAllowedForUser({
+            context:
+              typeof record.applicationContext === 'string' ? record.applicationContext : undefined,
+            email: currentEmail,
+            method: 'magic-link-verify',
             options,
+            payload,
+            req,
             user: user as unknown as Record<string, unknown>,
           })
 
@@ -332,9 +371,31 @@ export function createMagicLinkEndpoints(options: ResolvedAuthPluginOptions): En
             return authJson(GENERIC_MAGIC_LINK_ERROR, { status: 401 })
           }
 
+          // `magicLink.allowUser` is re-evaluated here as well: it may depend on
+          // state that changed between requesting and clicking the link.
+          if (options.magicLink.allowUser) {
+            const allowed = await options.magicLink.allowUser({
+              context:
+                typeof record.applicationContext === 'string' ?
+                  record.applicationContext
+                : undefined,
+              email: currentEmail,
+              payload,
+              req,
+              user: user as unknown as Record<string, unknown>,
+            })
+
+            if (!allowed) {
+              payload.logger.warn({ userId }, 'Magic link rejected by allowUser guard')
+              return authJson(GENERIC_MAGIC_LINK_ERROR, { status: 401 })
+            }
+          }
+
           const session = await issuePayloadSession({
+            loginMethod: 'magic-link-verify',
             payload,
             req,
+            respectLockout: options.accountLockout.blockPasswordlessLogins,
             userId,
             usersSlug: options.usersSlug,
           })

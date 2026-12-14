@@ -160,27 +160,131 @@ export interface MagicLinkAllowUserArgs {
 }
 
 /**
- * Who is allowed to log in at all. Without an allowlist only *existing* users
- * are accepted — this plugin never creates accounts for unknown email
- * addresses unless `magicLink.autoCreateUsers` is explicitly enabled.
+ * Every path that can end in a Payload session, as passed to
+ * `access.isAllowed`. Keeping the list explicit makes it possible to write
+ * rules like "regular users may use passkeys but no magic link".
+ */
+export type AccessMethod =
+  | 'agent-login'
+  | 'magic-link-request'
+  | 'magic-link-verify'
+  | 'oauth'
+  | 'passkey-login'
+  | 'passkey-register'
+  | 'password-login'
+  | 'password-reset'
+  | 'refresh'
+  | 'unknown'
+
+/**
+ * Arguments passed to `access.isAllowed`.
+ *
+ * `user` is the user document the session would be issued for, hydrated with
+ * `depth: 1` by the plugin, so relationship fields (e.g. a Sparrer-style
+ * `roles` → `roles` collection) arrive as populated documents. It is `null`
+ * only for `method: 'password-login'`/`'password-reset'` where Payload has no
+ * user yet, and it is a *prospective* document (`{ email }`) when a login would
+ * create the account (OAuth / magic link self-registration).
+ */
+export interface AccessCheckArgs {
+  /** Application context requested for this login, when contexts are used. */
+  context?: string
+  /** The (lowercased) email address of the account that would get a session. */
+  email: string
+  /** Why access is being decided — see `AccessMethod`. */
+  method: AccessMethod
+  payload: Payload
+  req: PayloadRequest
+  /** The user that would receive the session, `null` when none exists. */
+  user: null | Record<string, unknown>
+}
+
+/**
+ * Resolves the role value(s) of a user document.
+ *
+ * The default resolver handles the common shapes out of the box: a plain
+ * string, string arrays, relationship ids and populated relationship documents
+ * (from which `id` plus the first non-empty of `slug`/`name`/`role`/`value`/
+ * `title` is used). Configure `resolveRoles` when roles live behind a
+ * relationship that is *not* populated for you — e.g. a `users.roles` →
+ * `roles` relationship loaded with `depth: 0`.
+ */
+export type RoleResolver = (args: {
+  email: string
+  method: AccessMethod
+  payload: Payload
+  req: PayloadRequest
+  user: Record<string, unknown>
+}) => Promise<string[]> | string[]
+
+/**
+ * Who is allowed to log in at all.
+ *
+ * SECURITY DEFAULT: when none of `isAllowed`, `allowedRoles` and
+ * `allowedDomains` is configured, every session-issuing path is **denied** and
+ * the plugin logs a startup warning. Set `allowAllExistingUsers: true` to
+ * deliberately let every existing user of the users collection log in (the
+ * behaviour of v0.2.0).
  */
 export interface AccessConfig {
   /**
+   * Explicit opt-in for "every existing user of the users collection may log
+   * in". This is the v0.2.0 behaviour and is only safe when the collection
+   * itself is your allowlist.
+   * @default false
+   */
+  allowAllExistingUsers?: boolean
+  /**
    * Email domains that may request a magic link or register a passkey, e.g.
-   * `['example.com']`. Empty/omitted means: any domain of an existing user.
+   * `['example.com']`. Empty/omitted means: any domain.
    */
   allowedDomains?: string[]
   /**
-   * Roles that may log in. The user's role values are read from `roleField`.
-   * Empty/omitted means: any existing user (see `AccessConfig` doc above).
+   * Roles that may log in. Empty/omitted means: no role restriction (subject
+   * to `allowAllExistingUsers`).
    */
   allowedRoles?: string[]
   /**
-   * Field on the users collection that holds the role(s). Supports a single
-   * `select` field or a `select` field with `hasMany: true`.
-   * @default 'role'
+   * Pluggable, asynchronous access rule that is enforced on **every**
+   * session-issuing path: magic link request/verify, passkey login, passkey
+   * registration, OAuth, password login (`beforeLogin`), password reset and
+   * token refresh.
+   *
+   * It runs in addition to `allowedRoles`/`allowedDomains`/the default policy:
+   * when it returns `false` the login is denied. It may be the *only*
+   * configured rule — that counts as "an access rule is configured" and
+   * satisfies the secure default.
+   *
+   * The callback must be side-effect free and must never throw for a "deny"
+   * decision: a rejected promise is treated as a denial but is also logged as
+   * an error.
+   */
+  isAllowed?: (args: AccessCheckArgs) => boolean | Promise<boolean>
+  /**
+   * Custom role resolver. Use it when the roles relationship is not populated
+   * by the plugin's own reads.
+   */
+  resolveRoles?: RoleResolver
+  /**
+   * Clear the user's `sessions` array when their roles, email or application
+   * context change, so a lost role also loses the sessions that were issued
+   * while it was held. Refresh already re-checks access; this hook closes the
+   * window for the native `/api/users/refresh-token` endpoint as well.
+   * @default true
+   */
+  revokeSessionsOnAccessChange?: boolean
+  /**
+   * @deprecated Use `roleFields` (or `isAllowed`) instead. Kept for backwards
+   * compatibility and treated as `roleFields: [roleField]`.
    */
   roleField?: string
+  /**
+   * Field(s) on the users collection that hold the role(s). Supports plain
+   * strings, `select` fields with `hasMany: true`, relationship ids and
+   * populated relationship documents.
+   * @default ['role']
+   */
+  roleFields?: string[]
 }
 
 /**
@@ -217,12 +321,32 @@ export interface MagicLinkConfig {
    * The response body is identical for existing, unknown and disallowed
    * addresses, but the allowed path additionally sends an email, which takes
    * measurably longer. This floor flattens that difference for mail providers
-   * that answer faster than the floor. It is a mitigation, not a guarantee: a
-   * slow provider still leaks timing, so send mail through a queue if your
-   * threat model includes address enumeration.
-   * @default 400
+   * that answer faster than the floor: the default is deliberately above the
+   * 300–1500 ms a transactional provider usually needs. It is a mitigation, not
+   * a guarantee — a provider slower than the floor still leaks timing, so send
+   * mail through a queue if your threat model includes address enumeration.
+   * @default 1200
    */
   minResponseMs?: number
+}
+
+/**
+ * Account lockout behaviour.
+ *
+ * Payload locks an account after `maxLoginAttempts` failed **password**
+ * attempts (`auth.maxLoginAttempts` / `auth.lockTime`). A passwordless login is
+ * not a password guess: a passkey assertion or a single-use magic link proves
+ * possession, so an attacker must not be able to lock an account out of every
+ * login path by hammering the password endpoint.
+ */
+export interface AccountLockoutConfig {
+  /**
+   * Let Payload's lock block passwordless logins (passkey, magic link, OAuth)
+   * too. Off by default: a locked account can still log in passwordlessly, and
+   * a successful passwordless login clears the lock.
+   * @default false
+   */
+  blockPasswordlessLogins?: boolean
 }
 
 /**
@@ -286,6 +410,17 @@ export interface WebAuthnConfig {
    */
   promptReminderDays?: number
   /**
+   * A passkey is a permanent credential that outlives sessions and logouts, so
+   * registering one requires a *recent* authentication: the session that
+   * started the ceremony must be younger than this many seconds. A stolen
+   * session cookie can therefore not silently add an attacker-controlled
+   * passkey later on; the user has to authenticate again.
+   *
+   * Set to `0` to disable the freshness requirement (not recommended).
+   * @default 600 (10 minutes)
+   */
+  registrationMaxSessionAgeSeconds?: number
+  /**
    * WebAuthn user verification requirement. `required` forces a biometric/PIN
    * check for every ceremony, which is what makes a passkey a second factor
    * rather than "something the device has".
@@ -313,6 +448,15 @@ export interface AgentLoginConfig {
    * Falls back to the `AGENT_AUTO_LOGIN_SECRET` env var.
    */
   secret?: string
+  /**
+   * Extra field values for the auto-created agent user, merged into the created
+   * document (`email` and `password` cannot be overridden).
+   *
+   * Needed whenever `access.allowedRoles` is configured: the agent account must
+   * carry a role that passes the access rules, e.g.
+   * `userData: { role: 'admin' }` or `userData: { roles: [adminRoleId] }`.
+   */
+  userData?: Record<string, unknown>
 }
 
 /**
@@ -334,10 +478,17 @@ export interface RateLimitConfig {
   /**
    * Headers consulted for the client IP, in order of trust. Only headers your
    * edge or proxy overwrites are trustworthy — a client can send all of them
-   * itself. Set this to an empty array on a deployment without a sanitizing
-   * proxy: all clients then share one bucket, which is safer than handing an
-   * attacker a fresh bucket per request.
-   * @default ['x-vercel-forwarded-for', 'cf-connecting-ip', 'x-real-ip', 'x-forwarded-for']
+   * itself.
+   *
+   * Defaults to `['x-vercel-forwarded-for']` when the `VERCEL` environment
+   * variable is present (Vercel overwrites the header, so rotating it is not
+   * possible), and to `['x-forwarded-for']` (right-most entry) elsewhere — the
+   * safe choice behind nginx/Cloudflare with `proxy_add_x_forwarded_for`. On any
+   * other topology set this explicitly. Set it to an empty array on a deployment
+   * without a sanitizing proxy: all clients then share one bucket, which is
+   * safer than handing an attacker a fresh bucket per request.
+   *
+   * Sparrer deployment (Vercel): `['x-vercel-forwarded-for']`.
    */
   clientIpHeaders?: string[]
   /** Turn rate limiting off (not recommended in production). @default true */
@@ -352,7 +503,12 @@ export interface RateLimitConfig {
    */
   forwardedForIndex?: 'first' | 'last'
   /**
-   * Magic link requests per email address.
+   * Magic link requests per email address. Counted **only for requests that
+   * would send a link**, so an attacker cannot exhaust the bucket of an
+   * unknown or disallowed address; requests that hit the limit still receive
+   * the same generic response (never a 429, which would be an existence
+   * oracle) and the last link that was actually sent keeps working (its
+   * lifetime is refreshed). The per-IP rule stays the hard backstop.
    * @default { max: 3, windowSeconds: 900 }
    */
   magicLinkRequestPerEmail?: RateLimitRule
@@ -439,8 +595,10 @@ export interface AdminUIConfig {
  * Configuration options for the payload-auth-pwless plugin.
  */
 export interface PayloadAuthPluginConfig {
-  /** Who may log in (role/domain allowlist). */
+  /** Who may log in (role/domain allowlist + `isAllowed` callback). */
   access?: AccessConfig
+  /** Password-based account lockout behaviour (passkey/magic link are exempt). */
+  accountLockout?: AccountLockoutConfig
   /** Admin panel UI (login components + passkey management field). */
   adminUI?: AdminUIConfig
   /** Dev-only agent auto-login configuration. */
@@ -546,8 +704,15 @@ export interface PayloadAuthPluginConfig {
    */
   rateLimitCollectionSlug?: string
   /**
-   * WebAuthn Relying Party ID (typically the domain without port).
-   * Falls back to the hostname of `serverURL`.
+   * WebAuthn Relying Party ID (typically the domain without port), e.g.
+   * `'sparrer-immobilien.de'` or `'www.sparrer-immobilien.de'`.
+   *
+   * When set, this value **wins over the request hostname**: the plugin only
+   * serves ceremonies for origins whose host is the rpID or a subdomain of it
+   * (so `rpID: 'sparrer-immobilien.de'` accepts both the apex and `www`) and
+   * never derives the rpID from `Host` again. When omitted, the rpID is derived
+   * from the allowlisted request origin, falling back to `serverURL` — with a
+   * warning in production, where that fallback is not what you want.
    */
   rpID?: string
   /**
@@ -557,8 +722,11 @@ export interface PayloadAuthPluginConfig {
   rpName?: string
   /**
    * The URL of the application, used for OAuth callbacks and magic link
-   * URLs. Falls back to the `NEXT_PUBLIC_SERVER_URL` env var, then
-   * `http://localhost:3000`.
+   * URLs. Falls back to the `NEXT_PUBLIC_SERVER_URL` env var. In production
+   * (`NODE_ENV=production`) an explicit `serverURL` (option or env var) is
+   * **required**: the plugin throws at startup instead of silently falling
+   * back to `http://localhost:3000`, which would produce non-Secure cookies,
+   * localhost magic link URLs and a localhost WebAuthn rpID.
    */
   serverURL?: string
   /** Token configuration options. */
@@ -589,7 +757,16 @@ export interface ResolvedTokenConfig {
  * Resolved plugin options with all defaults applied.
  */
 export interface ResolvedAuthPluginOptions {
-  access: Required<AccessConfig>
+  access: {
+    allowAllExistingUsers: boolean
+    allowedDomains: string[]
+    allowedRoles: string[]
+    isAllowed: AccessConfig['isAllowed']
+    resolveRoles: AccessConfig['resolveRoles']
+    revokeSessionsOnAccessChange: boolean
+    roleFields: string[]
+  }
+  accountLockout: Required<AccountLockoutConfig>
   /**
    * The Payload admin route, used as the default post-login redirect.
    * Resolved from the Payload config's `routes.admin` by the plugin.
@@ -604,7 +781,7 @@ export interface ResolvedAuthPluginOptions {
     /** `undefined` means: derive from the Payload config's admin route. */
     redirectPath: string | undefined
   }
-  agentLogin: Pick<AgentLoginConfig, 'secret'> &
+  agentLogin: Pick<AgentLoginConfig, 'secret' | 'userData'> &
     Required<Pick<AgentLoginConfig, 'allowedHostnames' | 'email'>>
   allowedOrigins: string[]
   challengesSlug: string
@@ -653,6 +830,8 @@ export interface ResolvedAuthPluginOptions {
   >
   rateLimitSlug: string
   rpID: string
+  /** Whether `rpID` was configured explicitly (it then wins over the host). */
+  rpIDExplicit: boolean
   rpName: string
   serverURL: string
   tokens: ResolvedTokenConfig
@@ -662,6 +841,7 @@ export interface ResolvedAuthPluginOptions {
     maxPerUser: number
     promptAfterLogin: boolean
     promptReminderDays: number
+    registrationMaxSessionAgeSeconds: number
     userVerification: 'preferred' | 'required'
   }
   webauthnSlug: string
@@ -672,21 +852,54 @@ export interface ResolvedAuthPluginOptions {
  * hits these, a scripted client does.
  */
 /**
- * Headers consulted for the client IP by default, in order of trust. See
- * `RateLimitConfig.clientIpHeaders`.
+ * Default headers consulted for the client IP. Vercel overwrites
+ * `x-vercel-forwarded-for`, so on Vercel that single header is trustworthy and
+ * a client cannot rotate it. Everywhere else the right-most `x-forwarded-for`
+ * entry is the best (still proxy-dependent) guess, and deployments with a
+ * different topology must configure `rateLimit.clientIpHeaders` explicitly.
  */
-export const DEFAULT_CLIENT_IP_HEADERS = [
-  'x-vercel-forwarded-for',
-  'cf-connecting-ip',
-  'x-real-ip',
-  'x-forwarded-for',
-]
+export const VERCEL_CLIENT_IP_HEADERS = ['x-vercel-forwarded-for']
+export const DEFAULT_CLIENT_IP_HEADERS = ['x-forwarded-for']
+
+/**
+ * Picks the default client IP headers for the current environment
+ * (`VERCEL=1` is set by every Vercel runtime).
+ */
+export function resolveDefaultClientIpHeaders(
+  env: Record<string, string | undefined> = process.env,
+): string[] {
+  return env.VERCEL ? [...VERCEL_CLIENT_IP_HEADERS] : [...DEFAULT_CLIENT_IP_HEADERS]
+}
 
 /**
  * Default floor for the magic link request response time. See
- * `MagicLinkConfig.minResponseMs`.
+ * `MagicLinkConfig.minResponseMs`. Chosen above the 300–1500 ms a
+ * transactional mail provider typically needs.
  */
-export const DEFAULT_MAGIC_LINK_MIN_RESPONSE_MS = 400
+export const DEFAULT_MAGIC_LINK_MIN_RESPONSE_MS = 1200
+
+/**
+ * How much longer a magic link *JWT* stays signed than the database record
+ * that actually authorises it.
+ *
+ * The database row is the real gate (`consumedAt`/`expiresAt` are checked with
+ * an atomic update), so the JWT only needs to outlive the row. The grace window
+ * is what makes "the last link keeps working" possible: when a request is rate
+ * limited per address, the plugin refreshes the stored `expiresAt` of the
+ * newest un-consumed link (up to this factor) instead of sending a new mail.
+ */
+export const MAGIC_LINK_TOKEN_MAX_LIFETIME_MULTIPLIER = 4
+
+/**
+ * How recent the session behind a passkey *registration* must be. See
+ * `WebAuthnConfig.registrationMaxSessionAgeSeconds`.
+ */
+export const DEFAULT_REGISTRATION_SESSION_MAX_AGE_SECONDS = 10 * 60
+
+/**
+ * Default role fields read from the users collection.
+ */
+export const DEFAULT_ROLE_FIELDS = ['role']
 
 export const DEFAULT_RATE_LIMITS = {
   magicLinkRequestPerEmail: { max: 3, windowSeconds: 15 * 60 },
@@ -719,10 +932,60 @@ export function resolveConfiguredOAuthProviders(oauth: OAuthConfig | undefined):
 }
 
 /**
+ * Canonicalises an origin so allowlist comparisons are not defeated by a
+ * trailing slash or a default port (`https://example.com/` vs
+ * `https://example.com`).
+ */
+export function normalizeOrigin(origin: string): string {
+  try {
+    return new URL(origin).origin
+  } catch {
+    return origin.trim().replace(/\/+$/, '')
+  }
+}
+
+/**
+ * Canonicalises and de-duplicates a list of origins.
+ */
+export function normalizeOrigins(origins: string[]): string[] {
+  const normalized = new Set<string>()
+
+  for (const origin of origins) {
+    if (typeof origin !== 'string' || origin.length === 0) {
+      continue
+    }
+
+    const value = normalizeOrigin(origin)
+
+    if (value.length > 0) {
+      normalized.add(value)
+    }
+  }
+
+  return [...normalized]
+}
+
+/**
  * Resolves plugin options by applying defaults.
+ *
+ * Fails closed on a missing `serverURL` in production: silently defaulting to
+ * `http://localhost:3000` would produce non-Secure cookies, magic links
+ * pointing at localhost and a WebAuthn rpID of `localhost` — none of which is
+ * recoverable at runtime, and all of which look like a working install.
  */
 export function resolveOptions(opts: PayloadAuthPluginConfig = {}): ResolvedAuthPluginOptions {
-  const serverURL = opts.serverURL || process.env.NEXT_PUBLIC_SERVER_URL || 'http://localhost:3000'
+  const configuredServerURL = opts.serverURL || process.env.NEXT_PUBLIC_SERVER_URL
+
+  if (!configuredServerURL && process.env.NODE_ENV === 'production') {
+    throw new Error(
+      'payload-auth-pwless: `serverURL` (or NEXT_PUBLIC_SERVER_URL) is required in production. ' +
+        'Without it the plugin would fall back to http://localhost:3000, which breaks auth ' +
+        'cookies, magic link URLs and WebAuthn. Set it to the public origin, e.g. ' +
+        'serverURL: "https://www.example.com".',
+    )
+  }
+
+  const serverURL = configuredServerURL || 'http://localhost:3000'
   const url = new URL(serverURL)
 
   const contexts = opts.contexts ?? {}
@@ -732,11 +995,22 @@ export function resolveOptions(opts: PayloadAuthPluginConfig = {}): ResolvedAuth
   const enableWebAuthn = opts.enableWebAuthn ?? true
   const defaultContext = opts.defaultContext ?? contextNames[0]
 
+  const roleFields =
+    opts.access?.roleFields ??
+    (opts.access?.roleField !== undefined ? [opts.access.roleField] : DEFAULT_ROLE_FIELDS)
+
   return {
     access: {
+      allowAllExistingUsers: opts.access?.allowAllExistingUsers ?? false,
       allowedDomains: opts.access?.allowedDomains ?? [],
       allowedRoles: opts.access?.allowedRoles ?? [],
-      roleField: opts.access?.roleField ?? 'role',
+      isAllowed: opts.access?.isAllowed,
+      resolveRoles: opts.access?.resolveRoles,
+      revokeSessionsOnAccessChange: opts.access?.revokeSessionsOnAccessChange ?? true,
+      roleFields,
+    },
+    accountLockout: {
+      blockPasswordlessLogins: opts.accountLockout?.blockPasswordlessLogins ?? false,
     },
     // Overridden by the plugin with the Payload config's `routes.admin`.
     adminRoute: '/admin',
@@ -753,8 +1027,9 @@ export function resolveOptions(opts: PayloadAuthPluginConfig = {}): ResolvedAuth
       allowedHostnames: opts.agentLogin?.allowedHostnames ?? ['localhost', '127.0.0.1', '::1'],
       email: opts.agentLogin?.email ?? 'agent@localhost.dev',
       secret: opts.agentLogin?.secret,
+      userData: opts.agentLogin?.userData,
     },
-    allowedOrigins: opts.allowedOrigins ?? [serverURL],
+    allowedOrigins: normalizeOrigins(opts.allowedOrigins ?? [serverURL]),
     challengesSlug: opts.challengesCollectionSlug ?? DEFAULT_CHALLENGES_COLLECTION_SLUG,
     challengeTtlSeconds: DEFAULT_CHALLENGE_TTL_SECONDS,
     contexts,
@@ -780,7 +1055,7 @@ export function resolveOptions(opts: PayloadAuthPluginConfig = {}): ResolvedAuth
     },
     onboardingPath: opts.onboarding?.path,
     rateLimit: {
-      clientIpHeaders: opts.rateLimit?.clientIpHeaders ?? DEFAULT_CLIENT_IP_HEADERS,
+      clientIpHeaders: opts.rateLimit?.clientIpHeaders ?? resolveDefaultClientIpHeaders(),
       enabled: opts.rateLimit?.enabled ?? true,
       forwardedForIndex: opts.rateLimit?.forwardedForIndex ?? 'last',
       magicLinkRequestPerEmail:
@@ -797,7 +1072,10 @@ export function resolveOptions(opts: PayloadAuthPluginConfig = {}): ResolvedAuth
         opts.rateLimit?.passkeyRegisterPerUser ?? DEFAULT_RATE_LIMITS.passkeyRegisterPerUser,
     },
     rateLimitSlug: opts.rateLimitCollectionSlug ?? DEFAULT_RATE_LIMITS_COLLECTION_SLUG,
-    rpID: opts.rpID ?? url.hostname,
+    // `rpIDExplicit` is what makes the configured rpID win over the request
+    // host; the derived value is only a fallback for local/dev installs.
+    rpID: opts.rpID || url.hostname,
+    rpIDExplicit: Boolean(opts.rpID),
     rpName: opts.rpName ?? 'Payload',
     serverURL,
     tokens: {
@@ -810,6 +1088,9 @@ export function resolveOptions(opts: PayloadAuthPluginConfig = {}): ResolvedAuth
       maxPerUser: opts.webauthn?.maxPerUser ?? DEFAULT_MAX_PASSKEYS_PER_USER,
       promptAfterLogin: opts.webauthn?.promptAfterLogin ?? true,
       promptReminderDays: opts.webauthn?.promptReminderDays ?? 30,
+      registrationMaxSessionAgeSeconds:
+        opts.webauthn?.registrationMaxSessionAgeSeconds ??
+        DEFAULT_REGISTRATION_SESSION_MAX_AGE_SECONDS,
       userVerification: opts.webauthn?.userVerification ?? 'required',
     },
     webauthnSlug: opts.webauthnCollectionSlug ?? DEFAULT_WEBAUTHN_COLLECTION_SLUG,

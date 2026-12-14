@@ -1,84 +1,205 @@
 import type { PayloadRequest } from 'payload'
 
-import { describe, expect, it } from 'vitest'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 import type { ResolvedAuthPluginOptions } from '../types'
 
 import { resolveOptions } from '../types'
-import { resolveWebAuthnRP } from './webauthnRP'
+import {
+  findRpIDOriginMismatches,
+  isHostWithinRpID,
+  resetWebAuthnWarnings,
+  resolveWebAuthnRP,
+} from './webauthnRP'
 
 function makeOptions(
   overrides: Parameters<typeof resolveOptions>[0] = {},
 ): ResolvedAuthPluginOptions {
   return resolveOptions({
     allowedOrigins: ['http://app.localhost:3006', 'http://backoffice.localhost:3006'],
-    rpID: 'localhost',
-    rpName: 'Test App',
     serverURL: 'http://localhost:3006',
     ...overrides,
   })
 }
 
+const logger = { error: vi.fn(), info: vi.fn(), warn: vi.fn() }
+
 function makeReq(headers: Record<string, string>, url = 'http://localhost:3006/'): PayloadRequest {
   return {
     headers: new Headers(headers),
+    payload: { logger },
     url,
   } as unknown as PayloadRequest
 }
 
-describe('resolveWebAuthnRP', () => {
-  it('uses the allowlisted app.localhost subdomain when the browser is on it', () => {
-    // Regression: rpID must be the actual host, not the static `localhost`,
-    // otherwise WebAuthn throws "RP ID wrong" on the subdomain.
-    const req = makeReq({ host: 'app.localhost:3006' })
-    const { origin, rpID } = resolveWebAuthnRP(req, makeOptions())
-    expect(rpID).toBe('app.localhost')
-    expect(origin).toBe('http://app.localhost:3006')
+beforeEach(() => {
+  resetWebAuthnWarnings()
+  logger.warn.mockClear()
+})
+
+describe('resolveWebAuthnRP — rpID configured', () => {
+  const sparrer = makeOptions({
+    allowedOrigins: ['https://sparrer-immobilien.de', 'https://www.sparrer-immobilien.de'],
+    rpID: 'sparrer-immobilien.de',
+    serverURL: 'https://www.sparrer-immobilien.de',
   })
 
-  it('uses localhost when the browser is on the bare serverURL host', () => {
-    const req = makeReq({ host: 'localhost:3006' })
-    const { origin, rpID } = resolveWebAuthnRP(req, makeOptions())
+  it('keeps the configured rpID and serves the www origin under it', () => {
+    // The regression this fixes: the rpID used to be derived from the request
+    // host, so `www.` produced `www.example.com` while every migrated passkey
+    // was scoped to the apex — silently breaking all of them.
+    const req = makeReq(
+      { host: 'www.sparrer-immobilien.de', 'x-forwarded-proto': 'https' },
+      'https://www.sparrer-immobilien.de/',
+    )
+
+    const { origin, rpID, usedFallbackRpID } = resolveWebAuthnRP(req, sparrer)
+
+    expect(rpID).toBe('sparrer-immobilien.de')
+    expect(origin).toBe('https://www.sparrer-immobilien.de')
+    expect(usedFallbackRpID).toBe(false)
+  })
+
+  it('serves the apex origin as well (list of allowed origins)', () => {
+    const req = makeReq(
+      { host: 'sparrer-immobilien.de', 'x-forwarded-proto': 'https' },
+      'https://sparrer-immobilien.de/login',
+    )
+
+    const { origin, rpID } = resolveWebAuthnRP(req, sparrer)
+
+    expect(rpID).toBe('sparrer-immobilien.de')
+    expect(origin).toBe('https://sparrer-immobilien.de')
+  })
+
+  it('never derives a different domain from a forged host header', () => {
+    const req = makeReq({ host: 'evil.example.com' }, 'http://evil.example.com/')
+
+    const { origin, rpID } = resolveWebAuthnRP(req, sparrer)
+
+    expect(rpID).toBe('sparrer-immobilien.de')
+    expect(origin).toBe('https://www.sparrer-immobilien.de')
+    expect(logger.warn).toHaveBeenCalled()
+  })
+
+  it('accepts a subdomain host as rpID when the app configured one', () => {
+    const options = makeOptions({ rpID: 'localhost' })
+    const req = makeReq({ host: 'app.localhost:3006' })
+
+    const { origin, rpID } = resolveWebAuthnRP(req, options)
+
+    // `localhost` is a suffix of `app.localhost`, so the browser origin works.
     expect(rpID).toBe('localhost')
-    expect(origin).toBe('http://localhost:3006')
+    expect(origin).toBe('http://app.localhost:3006')
+  })
+})
+
+describe('resolveWebAuthnRP — no rpID configured', () => {
+  it('falls back to the allowlisted request host (dev convenience)', () => {
+    const req = makeReq({ host: 'app.localhost:3006' })
+
+    const { origin, rpID, usedFallbackRpID } = resolveWebAuthnRP(req, makeOptions())
+
+    expect(rpID).toBe('app.localhost')
+    expect(origin).toBe('http://app.localhost:3006')
+    expect(usedFallbackRpID).toBe(true)
   })
 
   it('respects x-forwarded-host / x-forwarded-proto from a reverse proxy', () => {
     const req = makeReq({
       host: 'localhost:3006',
-      'x-forwarded-host': 'app.localhost:3006',
+      'x-forwarded-host': 'backoffice.localhost:3006',
       'x-forwarded-proto': 'http',
     })
+
     const { origin, rpID } = resolveWebAuthnRP(req, makeOptions())
-    expect(rpID).toBe('app.localhost')
-    expect(origin).toBe('http://app.localhost:3006')
+
+    expect(rpID).toBe('backoffice.localhost')
+    expect(origin).toBe('http://backoffice.localhost:3006')
   })
 
-  it('honours a production subdomain in the allowlist (https)', () => {
-    const options = makeOptions({
-      allowedOrigins: ['https://app.example.com'],
-      serverURL: 'https://example.com',
-    })
-    const req = makeReq(
-      { host: 'app.example.com', 'x-forwarded-proto': 'https' },
-      'https://app.example.com/',
-    )
-    const { origin, rpID } = resolveWebAuthnRP(req, options)
-    expect(rpID).toBe('app.example.com')
-    expect(origin).toBe('https://app.example.com')
+  it('warns in production instead of silently trusting the request host', () => {
+    const previous = process.env.NODE_ENV
+    // @ts-expect-error writable at runtime
+    process.env.NODE_ENV = 'production'
+
+    try {
+      const req = makeReq(
+        { host: 'app.example.com', 'x-forwarded-proto': 'https' },
+        'https://app.example.com/',
+      )
+
+      const { rpID } = resolveWebAuthnRP(
+        req,
+        makeOptions({
+          allowedOrigins: ['https://app.example.com'],
+          serverURL: 'https://app.example.com',
+        }),
+      )
+
+      expect(rpID).toBe('app.example.com')
+      expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining('rpID'))
+    } finally {
+      // @ts-expect-error restore the test environment
+      process.env.NODE_ENV = previous
+    }
   })
 
-  it('falls back to serverURL when the request origin is NOT allowlisted (anti-spoofing)', () => {
-    // A forged Host header must NOT be able to bind credentials to an attacker domain.
+  it('uses serverURL when the request origin is not allowlisted (anti-spoofing)', () => {
     const req = makeReq({ host: 'evil.example.com' }, 'http://evil.example.com/')
+
     const { origin, rpID } = resolveWebAuthnRP(req, makeOptions())
+
     expect(origin).toBe('http://localhost:3006')
     expect(rpID).toBe('localhost')
   })
 
-  it('produces a matching rpID/origin pair so registration and verification agree', () => {
+  it('produces an origin whose host belongs to the rpID', () => {
     const req = makeReq({ host: 'app.localhost:3006' })
+
     const { origin, rpID } = resolveWebAuthnRP(req, makeOptions())
-    expect(new URL(origin).hostname).toBe(rpID)
+
+    expect(isHostWithinRpID(new URL(origin).hostname, rpID)).toBe(true)
+  })
+})
+
+describe('isHostWithinRpID', () => {
+  it('matches the rpID itself and its subdomains only', () => {
+    expect(isHostWithinRpID('example.com', 'example.com')).toBe(true)
+    expect(isHostWithinRpID('www.example.com', 'example.com')).toBe(true)
+    expect(isHostWithinRpID('app.www.example.com', 'example.com')).toBe(true)
+    expect(isHostWithinRpID('example.com.evil.test', 'example.com')).toBe(false)
+    expect(isHostWithinRpID('notexample.com', 'example.com')).toBe(false)
+  })
+})
+
+describe('findRpIDOriginMismatches', () => {
+  it('reports allowed origins that the rpID does not cover', () => {
+    const problems = findRpIDOriginMismatches(
+      makeOptions({
+        allowedOrigins: ['https://example.com', 'https://other.example.org'],
+        rpID: 'example.com',
+        serverURL: 'https://example.com',
+      }),
+    )
+
+    expect(problems).toHaveLength(1)
+    expect(problems[0]).toContain('other.example.org')
+  })
+
+  it('accepts apex + www for an apex rpID', () => {
+    expect(
+      findRpIDOriginMismatches(
+        makeOptions({
+          allowedOrigins: ['https://example.com', 'https://www.example.com'],
+          rpID: 'example.com',
+          serverURL: 'https://example.com',
+        }),
+      ),
+    ).toEqual([])
+  })
+
+  it('reports nothing when no rpID is configured', () => {
+    expect(findRpIDOriginMismatches(makeOptions())).toEqual([])
   })
 })

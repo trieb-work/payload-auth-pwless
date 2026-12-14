@@ -5,7 +5,9 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 
 import { findLastEmailTo, resetSentEmails } from '../../dev/helpers/testEmailAdapter'
 import config from '../../dev/payload.config'
+import { createAgentLoginEndpoint } from '../../src/endpoints/agent-login'
 import { createMagicLinkEndpoints } from '../../src/endpoints/magic-link'
+import { createRefreshEndpoints } from '../../src/endpoints/refresh'
 import { resolveOptions } from '../../src/types'
 import { generateUnusablePassword } from '../../src/utilities/passwords'
 import { hashToken } from '../../src/utilities/tokens'
@@ -14,6 +16,8 @@ let payload: Payload
 
 const options = resolveOptions({
   access: { allowedRoles: ['admin', 'editor'] },
+  // Keep the suite fast; the default floor is covered by unit tests.
+  magicLink: { minResponseMs: 0 },
   serverURL: 'http://localhost:3000',
 })
 
@@ -40,6 +44,17 @@ function makeRequest(body: unknown, extra: Partial<PayloadRequest> = {}): Payloa
     url: 'http://localhost:3000/api/auth/test',
     ...extra,
   } as unknown as PayloadRequest
+}
+
+/**
+ * Request from a specific client IP. The int suite shares one MongoDB, so
+ * per-IP rate limit buckets are shared as well — tests that need a fresh
+ * budget pick their own address.
+ */
+function makeRequestFrom(body: unknown, ip: string): PayloadRequest {
+  return makeRequest(body, {
+    headers: new Headers({ host: 'localhost:3000', 'x-forwarded-for': ip }),
+  })
 }
 
 function magicLinkHandler(path: string) {
@@ -297,12 +312,14 @@ describe('magic link login against a real Payload + MongoDB', () => {
     expect(findLastEmailTo('int-admin@example.com')).toBeDefined()
   })
 
-  it('rate limits magic link requests in the database', async () => {
+  it('rate limits magic link sends in the database', async () => {
     resetSentEmails()
     const email = 'int-limited@example.com'
     await createUser(email, 'admin')
 
     const limitedOptions = resolveOptions({
+      access: { allowedRoles: ['admin'] },
+      magicLink: { minResponseMs: 0 },
       rateLimit: { magicLinkRequestPerEmail: { max: 1, windowSeconds: 900 } },
       serverURL: 'http://localhost:3000',
     })
@@ -314,8 +331,21 @@ describe('magic link login against a real Payload + MongoDB', () => {
     const first = await handler(makeRequest({ email }))
     const second = await handler(makeRequest({ email }))
 
+    // The per-address budget answers generically (a 429 would tell an attacker
+    // whether the address exists) but does not send a second mail.
     expect(first.status).toBe(200)
-    expect(second.status).toBe(429)
+    expect(second.status).toBe(200)
+    expect(await second.json()).toEqual(await first.json())
+    expect(findLastEmailTo(email)).toBeDefined()
+
+    for (const address of [email]) {
+      const sent = await payload.find({
+        collection: 'magic-link-tokens',
+        overrideAccess: true,
+        where: { email: { equals: address } },
+      })
+      expect(sent.docs).toHaveLength(1)
+    }
 
     const counters = await payload.find({
       collection: 'auth-rate-limits',
@@ -327,6 +357,29 @@ describe('magic link login against a real Payload + MongoDB', () => {
     expect(JSON.stringify(counters.docs)).not.toContain(email)
   })
 
+  it('rate limits per client IP with a 429', async () => {
+    resetSentEmails()
+    const email = 'int-ip-limited@example.com'
+    await createUser(email, 'admin')
+
+    const limitedOptions = resolveOptions({
+      access: { allowedRoles: ['admin'] },
+      magicLink: { minResponseMs: 0 },
+      rateLimit: { magicLinkRequestPerIp: { max: 1, windowSeconds: 900 } },
+      serverURL: 'http://localhost:3000',
+    })
+
+    const handler = createMagicLinkEndpoints(limitedOptions).find(
+      (entry) => entry.path === '/auth/magic-link/request',
+    )!.handler
+
+    const first = await handler(makeRequestFrom({ email }, '10.77.0.1'))
+    const second = await handler(makeRequestFrom({ email }, '10.77.0.1'))
+
+    expect(first.status).toBe(200)
+    expect(second.status).toBe(429)
+  })
+
   it('does not create accounts for unknown addresses', async () => {
     const handler = magicLinkHandler('/auth/magic-link/request')
     const before = await payload.count({ collection: usersSlug })
@@ -335,5 +388,288 @@ describe('magic link login against a real Payload + MongoDB', () => {
 
     const after = await payload.count({ collection: usersSlug })
     expect(after.totalDocs).toBe(before.totalDocs)
+  })
+})
+
+describe('access rules against a real Payload + MongoDB', () => {
+  function handlerFor(path: string, pluginOptions: ReturnType<typeof resolveOptions>) {
+    const endpoint = createMagicLinkEndpoints(pluginOptions).find((entry) => entry.path === path)
+    if (!endpoint) {
+      throw new Error(`endpoint ${path} not found`)
+    }
+    return endpoint.handler
+  }
+
+  const openOptions = resolveOptions({
+    access: { allowAllExistingUsers: true },
+    magicLink: { minResponseMs: 0 },
+    serverURL: 'http://localhost:3000',
+  })
+
+  it('logs in a user whose role lives in a relationship (Sparrer style)', async () => {
+    resetSentEmails()
+
+    const role = await payload.create({
+      collection: 'roles',
+      data: { name: 'Administrator', slug: 'int-admin-role' },
+      overrideAccess: true,
+    })
+
+    const email = 'int-rel-role@example.com'
+    await payload.create({
+      collection: usersSlug,
+      data: {
+        email,
+        password: generateUnusablePassword(),
+        // The `role` select stays 'editor' so the plugin's own (dev) config,
+        // which uses `role`, keeps working — this user is admitted by the
+        // relationship role below.
+        role: 'editor',
+        roles: [role.id],
+      },
+      overrideAccess: true,
+    })
+
+    const relationshipOptions = resolveOptions({
+      access: { allowedRoles: ['int-admin-role'], roleFields: ['roles'] },
+      magicLink: { minResponseMs: 0 },
+      serverURL: 'http://localhost:3000',
+    })
+
+    const request = handlerFor('/auth/magic-link/request', relationshipOptions)
+    const response = await request(makeRequestFrom({ email }, '10.77.1.4'))
+
+    expect(response.status).toBe(200)
+    const sent = findLastEmailTo(email)
+    expect(sent).toBeDefined()
+
+    const verify = handlerFor('/auth/magic-link/verify', relationshipOptions)
+    const verifyResponse = await verify(
+      makeRequestFrom({ token: readTokenFromEmail(sent!.html) }, '10.77.1.5'),
+    )
+
+    // The relationship role made it through both the request and the verify
+    // path (the previous implementation locked every relationship-role account
+    // out, because it only understood plain string roles).
+    expect(verifyResponse.status).toBe(200)
+
+    const storedUser = (await payload.db.findOne({
+      collection: usersSlug,
+      where: { email: { equals: email } },
+    })) as unknown as { sessions?: unknown[] }
+
+    expect(storedUser.sessions).toHaveLength(1)
+  })
+
+  it('denies every login while no access rule is configured (secure default)', async () => {
+    resetSentEmails()
+
+    const email = 'int-no-rule@example.com'
+    await createUser(email, 'admin')
+
+    const noRule = resolveOptions({
+      magicLink: { minResponseMs: 0 },
+      serverURL: 'http://localhost:3000',
+    })
+
+    const response = await handlerFor(
+      '/auth/magic-link/request',
+      noRule,
+    )(makeRequestFrom({ email }, '10.77.0.2'))
+
+    expect(response.status).toBe(200)
+    expect(findLastEmailTo(email)).toBeUndefined()
+  })
+
+  it('grants access when allowAllExistingUsers is set explicitly', async () => {
+    resetSentEmails()
+
+    const email = 'int-open@example.com'
+    await createUser(email, 'admin')
+
+    const response = await handlerFor(
+      '/auth/magic-link/request',
+      openOptions,
+    )(makeRequestFrom({ email }, '10.77.0.3'))
+
+    expect(response.status).toBe(200)
+    expect(findLastEmailTo(email)).toBeDefined()
+  })
+
+  it('enforces an async access.isAllowed on the real stack', async () => {
+    resetSentEmails()
+
+    const email = 'int-isallowed@example.com'
+    const userId = await createUser(email, 'admin')
+    await payload.update({
+      id: userId,
+      collection: usersSlug,
+      data: { onboardingComplete: true },
+      overrideAccess: true,
+    })
+
+    const isAllowed = async ({ user }: { user: null | Record<string, unknown> }) =>
+      user?.onboardingComplete === true
+
+    const ruleOptions = resolveOptions({
+      access: { isAllowed: isAllowed as never },
+      magicLink: { minResponseMs: 0 },
+      serverURL: 'http://localhost:3000',
+    })
+
+    const allowed = await handlerFor(
+      '/auth/magic-link/request',
+      ruleOptions,
+    )(makeRequestFrom({ email }, '10.77.0.4'))
+    expect(allowed.status).toBe(200)
+    expect(findLastEmailTo(email)).toBeDefined()
+
+    resetSentEmails()
+    await payload.update({
+      id: userId,
+      collection: usersSlug,
+      data: { onboardingComplete: false },
+      overrideAccess: true,
+    })
+
+    const denied = await handlerFor(
+      '/auth/magic-link/request',
+      ruleOptions,
+    )(makeRequestFrom({ email }, '10.77.0.5'))
+    expect(denied.status).toBe(200)
+    expect(findLastEmailTo(email)).toBeUndefined()
+  })
+
+  it('rejects a magic link whose account email changed after it was issued', async () => {
+    resetSentEmails()
+
+    const email = 'int-email-change@example.com'
+    const userId = await createUser(email, 'admin')
+
+    const request = handlerFor('/auth/magic-link/request', openOptions)
+    await request(makeRequestFrom({ email }, '10.77.0.6'))
+
+    const token = readTokenFromEmail(findLastEmailTo(email)!.html)
+
+    await payload.update({
+      id: userId,
+      collection: usersSlug,
+      data: { email: 'int-email-changed@example.com' },
+      overrideAccess: true,
+    })
+
+    const verify = handlerFor('/auth/magic-link/verify', openOptions)
+    const response = await verify(makeRequestFrom({ token }, '10.77.0.7'))
+
+    expect(response.status).toBe(401)
+  })
+
+  it('keeps the last link valid when the send budget is exhausted (anti-DoS)', async () => {
+    resetSentEmails()
+
+    const email = 'int-dos@example.com'
+    await createUser(email, 'admin')
+
+    const limited = resolveOptions({
+      access: { allowedRoles: ['admin'] },
+      magicLink: { minResponseMs: 0 },
+      rateLimit: { magicLinkRequestPerEmail: { max: 1, windowSeconds: 900 } },
+      serverURL: 'http://localhost:3000',
+    })
+
+    const request = handlerFor('/auth/magic-link/request', limited)
+    await request(makeRequestFrom({ email }, '10.77.0.8'))
+    const token = readTokenFromEmail(findLastEmailTo(email)!.html)
+
+    // Second request: no new mail, but the first link must still work.
+    const blocked = await request(makeRequestFrom({ email }, '10.77.0.9'))
+    expect(blocked.status).toBe(200)
+    expect(findLastEmailTo(email)).toBeDefined()
+
+    const verify = handlerFor('/auth/magic-link/verify', limited)
+    const response = await verify(makeRequestFrom({ token }, '10.77.1.1'))
+
+    expect(response.status).toBe(200)
+  })
+
+  it('re-checks the access rules on token refresh and revokes lost sessions', async () => {
+    resetSentEmails()
+
+    const email = 'int-refresh@example.com'
+    const userId = await createUser(email, 'admin')
+
+    const createHandler = createRefreshEndpoints(options).find(
+      (entry) => entry.path === '/auth/refresh',
+    )!.handler
+
+    // Build a session through the magic link flow so the stored `sid` is real.
+    const request = handlerFor('/auth/magic-link/request', options)
+    await request(makeRequestFrom({ email }, '10.77.1.2'))
+    const verify = handlerFor('/auth/magic-link/verify', options)
+    const verifyResponse = await verify(
+      makeRequestFrom({ token: readTokenFromEmail(findLastEmailTo(email)!.html) }, '10.77.1.3'),
+    )
+    expect(verifyResponse.status).toBe(200)
+
+    const stored = (await payload.db.findOne({
+      collection: usersSlug,
+      where: { id: { equals: userId } },
+    })) as unknown as { sessions?: { id: string }[] }
+    const sid = stored.sessions![0].id
+
+    const refreshRequest = (reqUser: Record<string, unknown>) =>
+      ({
+        headers: new Headers({ host: 'localhost:3000', 'x-forwarded-for': '10.42.0.9' }),
+        payload,
+        url: 'http://localhost:3000/api/auth/refresh',
+        user: reqUser,
+      }) as unknown as PayloadRequest
+
+    const refreshUser = { id: userId, _sid: sid, collection: usersSlug, email }
+
+    const allowed = await createHandler(refreshRequest(refreshUser))
+    expect(allowed.status).toBe(200)
+
+    // Role removed in the meantime → refresh refuses and revokes.
+    await payload.update({
+      id: userId,
+      collection: usersSlug,
+      data: { role: 'viewer' },
+      overrideAccess: true,
+    })
+
+    const denied = await createHandler(refreshRequest(refreshUser))
+    expect(denied.status).toBe(401)
+
+    const afterDenial = (await payload.db.findOne({
+      collection: usersSlug,
+      where: { id: { equals: userId } },
+    })) as unknown as { sessions?: unknown[] }
+
+    expect(afterDenial.sessions ?? []).toHaveLength(0)
+  })
+})
+
+describe('dev-only agent login', () => {
+  it('issues a session for the auto-created agent account that passes the access rule', async () => {
+    const agentOptions = resolveOptions({
+      access: { allowedRoles: ['admin', 'editor'] },
+      agentLogin: { secret: 'int-agent-secret', userData: { role: 'admin' } },
+      enableAgentLogin: true,
+      magicLink: { minResponseMs: 0 },
+      serverURL: 'http://localhost:3000',
+    })
+
+    const endpoint = createAgentLoginEndpoint(agentOptions)
+    const response = await endpoint.handler({
+      headers: new Headers({ host: 'localhost:3000' }),
+      payload,
+      url: 'http://localhost:3000/api/auth/agent-login?secret=int-agent-secret',
+    } as unknown as PayloadRequest)
+
+    expect(response.status).toBe(302)
+    expect(
+      response.headers.getSetCookie().some((cookie) => cookie.startsWith('payload-token=')),
+    ).toBe(true)
   })
 })

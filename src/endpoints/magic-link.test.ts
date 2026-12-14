@@ -21,8 +21,11 @@ afterAll(() => {
 })
 
 // `minResponseMs` is disabled for most tests so the suite stays fast; the floor
-// itself is covered by its own test below.
+// itself is covered by its own test below. Every other option is left at its
+// default, except that the tests deliberately opt in to "any existing user" —
+// the *default* is deny (covered in its own describe block).
 const baseOptions = resolveOptions({
+  access: { allowAllExistingUsers: true },
   magicLink: { minResponseMs: 0 },
   serverURL: 'http://localhost:3006',
 })
@@ -157,6 +160,7 @@ describe('magic link request', () => {
 
   it('creates an account when autoCreateUsers is enabled', async () => {
     const options = resolveOptions({
+      access: { allowAllExistingUsers: true },
       magicLink: { autoCreateUsers: true, minResponseMs: 0 },
       serverURL: 'http://localhost:3006',
     })
@@ -179,8 +183,10 @@ describe('magic link request', () => {
     expect(h.sendEmail).not.toHaveBeenCalled()
   })
 
-  it('rate limits per email address', async () => {
+  it('rate limits sends per email address without becoming an existence oracle', async () => {
     const options = resolveOptions({
+      access: { allowAllExistingUsers: true },
+      magicLink: { minResponseMs: 0 },
       rateLimit: { magicLinkRequestPerEmail: { max: 2, windowSeconds: 900 } },
       serverURL: 'http://localhost:3006',
     })
@@ -191,9 +197,62 @@ describe('magic link request', () => {
     const second = await handlers.request(req(h, { email: 'user@example.com' }, '10.0.1.2'))
     const third = await handlers.request(req(h, { email: 'user@example.com' }, '10.0.1.3'))
 
-    expect(first.status).toBe(200)
-    expect(second.status).toBe(200)
-    expect(third.status).toBe(429)
+    // The per-address budget never answers 429: a 429 for an existing address
+    // and 200 for an unknown one would be an account enumeration oracle.
+    expect([first.status, second.status, third.status]).toEqual([200, 200, 200])
+    expect(await third.json()).toEqual(await first.json())
+    // Only the two sends that fit the budget went out.
+    expect(h.sendEmail).toHaveBeenCalledTimes(2)
+    expect(h.store['magic-link-tokens']).toHaveLength(2)
+  })
+
+  it('does not let an attacker burn the per-address budget of an unknown address', async () => {
+    const options = resolveOptions({
+      access: { allowAllExistingUsers: true },
+      magicLink: { minResponseMs: 0 },
+      rateLimit: { magicLinkRequestPerEmail: { max: 1, windowSeconds: 900 } },
+      serverURL: 'http://localhost:3006',
+    })
+    const h = harness()
+    const handlers = endpoints(options)
+
+    // Two requests for an address that does not exist: nothing is sent, so the
+    // per-address counter (which only counts sends) stays untouched.
+    await handlers.request(req(h, { email: 'ghost@example.com' }, '10.0.5.1'))
+    await handlers.request(req(h, { email: 'ghost2@example.com' }, '10.0.5.1'))
+
+    await handlers.request(req(h, { email: 'user@example.com' }, '10.0.5.1'))
+
+    expect(h.sendEmail).toHaveBeenCalledTimes(1)
+  })
+
+  it('keeps the previously sent link valid when the send budget is exhausted', async () => {
+    const options = resolveOptions({
+      access: { allowAllExistingUsers: true },
+      magicLink: { minResponseMs: 0 },
+      rateLimit: { magicLinkRequestPerEmail: { max: 1, windowSeconds: 900 } },
+      serverURL: 'http://localhost:3006',
+    })
+    const h = harness()
+    const handlers = endpoints(options)
+
+    await handlers.request(req(h, { email: 'user@example.com' }, '10.0.6.1'))
+
+    // Simulate the link being close to expiry when the attacker blocks new
+    // sends: the stored record is refreshed instead of a new mail going out.
+    const stored = h.store['magic-link-tokens'][0]
+    stored.expiresAt = new Date(Date.now() - 1000).toISOString()
+
+    const blocked = await handlers.request(req(h, { email: 'user@example.com' }, '10.0.6.2'))
+
+    expect(blocked.status).toBe(200)
+    expect(await blocked.json()).toEqual({
+      message: expect.any(String),
+      success: true,
+    })
+    expect(h.sendEmail).toHaveBeenCalledTimes(1)
+    expect(h.store['magic-link-tokens']).toHaveLength(1)
+    expect(new Date(String(stored.expiresAt)).getTime()).toBeGreaterThan(Date.now())
   })
 
   it('can hold a response floor so timing does not leak existence', async () => {
@@ -214,6 +273,8 @@ describe('magic link request', () => {
 
   it('rate limits per client IP', async () => {
     const options = resolveOptions({
+      access: { allowAllExistingUsers: true },
+      magicLink: { minResponseMs: 0 },
       rateLimit: { magicLinkRequestPerIp: { max: 1, windowSeconds: 900 } },
       serverURL: 'http://localhost:3006',
     })
@@ -286,6 +347,8 @@ describe('magic link verification', () => {
 
   it('rejects an expired token', async () => {
     const options = resolveOptions({
+      access: { allowAllExistingUsers: true },
+      magicLink: { minResponseMs: 0 },
       serverURL: 'http://localhost:3006',
       tokens: { magicLinkValidity: 900 },
     })
@@ -332,6 +395,7 @@ describe('magic link verification', () => {
 
     // Issue the token with the role still granted, then remove the role.
     const permissive = resolveOptions({
+      access: { allowAllExistingUsers: true },
       magicLink: { minResponseMs: 0 },
       serverURL: 'http://localhost:3006',
     })
@@ -361,5 +425,168 @@ describe('magic link verification', () => {
     await expect(jwtVerify(token, sameKey)).resolves.toBeDefined()
     await expect(jwtVerify(token, otherKey)).rejects.toThrow()
     await expect(jwtVerify(token, payloadAuthKey)).rejects.toThrow()
+  })
+})
+
+describe('magic link access rules (secure default)', () => {
+  it('denies every request while no access rule is configured', async () => {
+    const options = resolveOptions({
+      magicLink: { minResponseMs: 0 },
+      serverURL: 'http://localhost:3006',
+    })
+    const h = harness()
+
+    const response = await endpoints(options).request(req(h, { email: 'user@example.com' }))
+
+    // The response must stay generic — the denial is not an oracle.
+    expect(response.status).toBe(200)
+    expect(await response.json()).toEqual({ message: expect.any(String), success: true })
+    expect(h.sendEmail).not.toHaveBeenCalled()
+    expect(h.store['magic-link-tokens']).toHaveLength(0)
+  })
+
+  it('honours an async access.isAllowed callback', async () => {
+    const allowed = vi.fn().mockResolvedValue(true)
+    const options = resolveOptions({
+      access: { isAllowed: allowed },
+      magicLink: { minResponseMs: 0 },
+      serverURL: 'http://localhost:3006',
+    })
+    const h = harness()
+
+    await endpoints(options).request(req(h, { email: 'user@example.com' }))
+
+    expect(h.sendEmail).toHaveBeenCalledTimes(1)
+    expect(allowed).toHaveBeenCalledWith(
+      expect.objectContaining({ email: 'user@example.com', method: 'magic-link-request' }),
+    )
+
+    const denied = resolveOptions({
+      access: { isAllowed: async () => false },
+      magicLink: { minResponseMs: 0 },
+      serverURL: 'http://localhost:3006',
+    })
+    const blocked = harness()
+
+    const response = await endpoints(denied).request(req(blocked, { email: 'user@example.com' }))
+
+    expect(response.status).toBe(200)
+    expect(blocked.sendEmail).not.toHaveBeenCalled()
+  })
+
+  it('does not self-register an account while allowedRoles is configured', async () => {
+    // A prospective account has no roles, so it cannot satisfy a role rule.
+    const options = resolveOptions({
+      access: { allowedRoles: ['admin'] },
+      magicLink: { autoCreateUsers: true, minResponseMs: 0 },
+      serverURL: 'http://localhost:3006',
+    })
+    const h = harness()
+
+    await endpoints(options).request(req(h, { email: 'newcomer@example.com' }))
+
+    expect(h.store.users).toHaveLength(1)
+    expect(h.sendEmail).not.toHaveBeenCalled()
+  })
+
+  it('honours relationship roles through the documented resolver', async () => {
+    const options = resolveOptions({
+      access: {
+        allowedRoles: ['admin'],
+        resolveRoles: async ({ user }) => {
+          const ids = Array.isArray(user.roles) ? user.roles.map(String) : []
+          return ids.includes('role-admin') ? ['admin'] : ['editor']
+        },
+        roleFields: ['roles'],
+      },
+      magicLink: { minResponseMs: 0 },
+      serverURL: 'http://localhost:3006',
+    })
+    const h = harness()
+    h.store.users[0].roles = ['role-admin']
+
+    await endpoints(options).request(req(h, { email: 'user@example.com' }))
+
+    expect(h.sendEmail).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('magic link verification guards', () => {
+  async function issueToken(h: Harness, options = baseOptions): Promise<string> {
+    const handlers = endpoints(options)
+    await handlers.request(req(h, { email: 'user@example.com' }))
+    const emailArgs = h.sendEmail.mock.calls[0][0] as { html: string }
+    return new URL(emailArgs.html.match(/href="([^"]+)"/)![1]).searchParams.get('token')!
+  }
+
+  it('rejects a link whose token email is no longer the account email', async () => {
+    const h = harness()
+    const handlers = endpoints()
+    const token = await issueToken(h)
+
+    // The address was changed after the link went out (e.g. following a
+    // compromise): the old link must not still hand out a session.
+    h.store.users[0].email = 'someone-else@example.com'
+
+    const response = await handlers.verify(req(h, { token }, '10.2.0.1'))
+
+    expect(response.status).toBe(401)
+    expect(await response.json()).toEqual({ error: expect.stringContaining('invalid') })
+    expect(h.store.users[0].sessions ?? []).toHaveLength(0)
+  })
+
+  it('re-evaluates magicLink.allowUser when the link is clicked', async () => {
+    const h = harness()
+    const token = await issueToken(h)
+
+    let allow = true
+    const options = resolveOptions({
+      access: { allowAllExistingUsers: true },
+      magicLink: {
+        allowUser: () => allow,
+        minResponseMs: 0,
+      },
+      serverURL: 'http://localhost:3006',
+    })
+
+    allow = false
+
+    const response = await endpoints(options).verify(req(h, { token }, '10.2.1.1'))
+
+    expect(response.status).toBe(401)
+    expect(h.store.users[0].sessions ?? []).toHaveLength(0)
+  })
+
+  it('re-evaluates access.isAllowed when the link is clicked', async () => {
+    const h = harness()
+    const token = await issueToken(h)
+
+    const options = resolveOptions({
+      access: { isAllowed: async () => false },
+      magicLink: { minResponseMs: 0 },
+      serverURL: 'http://localhost:3006',
+    })
+
+    const response = await endpoints(options).verify(req(h, { token }, '10.2.2.1'))
+
+    expect(response.status).toBe(401)
+    expect(h.store.users[0].sessions ?? []).toHaveLength(0)
+  })
+
+  it('runs the access rule for the verify path with the verify method', async () => {
+    const h = harness()
+    const token = await issueToken(h)
+
+    const isAllowed = vi.fn().mockResolvedValue(true)
+    const options = resolveOptions({
+      access: { isAllowed },
+      magicLink: { minResponseMs: 0 },
+      serverURL: 'http://localhost:3006',
+    })
+
+    const response = await endpoints(options).verify(req(h, { token }, '10.2.3.1'))
+
+    expect(response.status).toBe(200)
+    expect(isAllowed).toHaveBeenCalledWith(expect.objectContaining({ method: 'magic-link-verify' }))
   })
 })

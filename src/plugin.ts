@@ -17,11 +17,14 @@ import { createOnboardingEndpoints } from './endpoints/onboarding'
 import { createRefreshEndpoints } from './endpoints/refresh'
 import { createWebAuthnEndpoints } from './endpoints/webauthn'
 import { buildUserFields } from './fields/userFields'
+import { createRevokeSessionsOnAccessChangeHook } from './hooks/accessChange'
 import { createBeforeLoginAccessGuard } from './hooks/accessGuard'
 import { createTrackLastLoginHook } from './hooks/afterLogin'
 import { pluginTranslations } from './i18n/translations'
 import { resolveOptions } from './types'
+import { hasAccessRule } from './utilities/access'
 import { ensureTtlIndexes } from './utilities/ttlIndexes'
+import { findRpIDOriginMismatches } from './utilities/webauthnRP'
 
 /**
  * Passwordless authentication plugin for Payload CMS.
@@ -118,7 +121,44 @@ export const authPlugin = (pluginOptions: PayloadAuthPluginConfig = {}): Plugin 
 
       if (hadDisabledLocalStrategy) {
         payload.logger.warn(
-          "authPlugin re-enabled Payload's local auth strategy (auth.disableLocalStrategy was set on the users collection). Native sessions, refresh and logout depend on it, and access.allowedRoles/allowedDomains are enforced for every login through the beforeLogin hook.",
+          "authPlugin re-enabled Payload's local auth strategy (auth.disableLocalStrategy was set on the users collection). Native sessions, refresh and logout depend on it, and access.isAllowed/allowedRoles/allowedDomains are enforced for every login through the beforeLogin hook.",
+        )
+      }
+
+      if (!hasAccessRule(options.access) && !options.access.allowAllExistingUsers) {
+        // Loud on purpose: without a rule every login path denies, and an
+        // operator who upgrades into that state must find out from the log, not
+        // from a support ticket.
+        payload.logger.error(
+          [
+            'SECURITY: payload-auth-pwless has no access rule configured.',
+            'Every login path (magic link, passkey, OAuth, password login, password reset,',
+            'token refresh) is DENIED until exactly one of the following is configured:',
+            '  access: { isAllowed: async ({ user, req, method }) => user?.active === true }',
+            "  access: { allowedRoles: ['admin'], roleFields: ['roles'] }",
+            "  access: { allowedDomains: ['example.com'] }",
+            'or, to deliberately admit every existing user of the users collection:',
+            '  access: { allowAllExistingUsers: true }',
+            'See README "Access control" for details.',
+          ].join('\n'),
+        )
+      } else if (!hasAccessRule(options.access) && options.access.allowAllExistingUsers) {
+        payload.logger.warn(
+          'payload-auth-pwless: access.allowAllExistingUsers is enabled — every existing user of ' +
+            `"${options.usersSlug}" may log in. Make sure the collection itself is your allowlist.`,
+        )
+      }
+
+      for (const problem of findRpIDOriginMismatches(options)) {
+        payload.logger.error(`SECURITY: WebAuthn rpID/origin mismatch. ${problem}`)
+      }
+
+      if (options.rateLimit.clientIpHeaders.includes('x-forwarded-for')) {
+        payload.logger.warn(
+          'payload-auth-pwless: rate limiting trusts the x-forwarded-for header. This is only ' +
+            'safe behind a proxy that overwrites it (nginx proxy_add_x_forwarded_for, Vercel, ' +
+            '...). Set rateLimit.clientIpHeaders explicitly for any other topology, or to [] to ' +
+            'trust no header at all.',
         )
       }
 
@@ -278,11 +318,18 @@ function extendUsersCollection(
     fields: [...existingFields, ...buildUserFields(options)],
     hooks: {
       ...existingHooks,
+      // Revokes every session of a user whose roles, email or application
+      // context changed, so a role that is taken away also takes the sessions
+      // issued under it.
+      afterChange: [
+        ...(existingHooks.afterChange || []),
+        createRevokeSessionsOnAccessChangeHook(options),
+      ],
       afterLogin: [
         ...(existingHooks.afterLogin || []),
         createTrackLastLoginHook(options.usersSlug),
       ],
-      // Applies the access allowlist to *every* login, including Payload's own
+      // Applies the access rules to *every* login, including Payload's own
       // email+password login and the password-reset flow, and also runs for the
       // magic link and passkey sessions this plugin creates.
       beforeLogin: [...(existingHooks.beforeLogin || []), createBeforeLoginAccessGuard(options)],

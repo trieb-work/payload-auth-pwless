@@ -9,6 +9,8 @@ import { isSessionUserForCollection } from '../utilities/access'
 import { asCollectionSlug } from '../utilities/collectionSlug'
 import { authJson } from '../utilities/cookies'
 import { getClientIdentifier, getClientIp } from '../utilities/getClientIp'
+import { isLoginAllowedForUser, loadUserForAccessCheck } from '../utilities/loginGuard'
+import { revokeAllPayloadSessions } from '../utilities/nativeSession'
 import { consumeRateLimit, rateLimitHeaders } from '../utilities/rateLimiter'
 
 /**
@@ -57,6 +59,58 @@ export function createRefreshEndpoints(options: ResolvedAuthPluginOptions): Endp
         // endpoint behaves the same way.
         if (!isSessionUserForCollection(req.user, options.usersSlug)) {
           return authJson({ error: 'Authentication required' }, { status: 401 })
+        }
+
+        const sessionUserId = (req.user as { id: number | string }).id
+
+        // Re-check the access rules on *every* refresh. A user who lost the
+        // role that granted access must not be able to keep extending the
+        // session until the `sessions` array is cleared by hand; Payload's own
+        // refresh path does not know about these rules either, which is what
+        // the users `afterChange` hook covers.
+        const freshUser = await loadUserForAccessCheck({
+          payload,
+          req,
+          userId: sessionUserId,
+          usersSlug: options.usersSlug,
+        })
+
+        if (!freshUser) {
+          payload.logger.error(
+            { userId: sessionUserId },
+            'Token refresh denied: the user document could not be loaded',
+          )
+          return authJson({ error: 'Token could not be refreshed' }, { status: 401 })
+        }
+
+        const emailValue = freshUser.email ?? (req.user as { email?: unknown } | null)?.email
+        const decision = await isLoginAllowedForUser({
+          email: typeof emailValue === 'string' ? emailValue : '',
+          method: 'refresh',
+          options,
+          payload,
+          req,
+          user: freshUser as unknown as Record<string, unknown>,
+        })
+
+        if (!decision.allowed) {
+          payload.logger.warn(
+            { reason: decision.reason, userId: sessionUserId },
+            'Token refresh denied by access rules — revoking the sessions',
+          )
+
+          try {
+            await revokeAllPayloadSessions({
+              payload,
+              req,
+              userId: sessionUserId,
+              usersSlug: options.usersSlug,
+            })
+          } catch (error) {
+            payload.logger.error({ err: error, userId: sessionUserId }, 'Session revocation failed')
+          }
+
+          return authJson({ error: 'Token could not be refreshed' }, { status: 401 })
         }
 
         try {
