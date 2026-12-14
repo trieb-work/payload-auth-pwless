@@ -43,15 +43,16 @@ Also listed in the migration table in the README, which has the full list:
 
 ## Emails
 
-- **`email.messages`** replaces single texts per language, and can add a language
-  the plugin does not ship (`{ fr: { subject: '…' } }`). Keys are BCP-47 tags and
-  are matched case-insensitively; a region-specific entry (`'de-AT'`) wins over
-  the language's own entry (`'de'`). Anything not overridden keeps the built-in
-  copy, which is German for `de*` and English otherwise.
+- **`email.messages`** replaces single texts per language, and can add a
+  language the plugin does not ship (`{ fr: { subject: '…' } }`). Keys are
+  BCP-47 tags and are matched case-insensitively; a region-specific entry
+  (`'de-AT'`) wins over the language's own entry (`'de'`). Anything not
+  overridden keeps the built-in copy, which is German for `de*` and English
+  otherwise.
 - **`email.translate`** runs for every text after `messages` and receives the
   effective default plus the variables (`productName`, `recipientName`,
-  `validityMinutes`, `deviceName`), so an app can interpolate values the built-in
-  texts do not expose. Both options also exist per context.
+  `validityMinutes`, `deviceName`), so an app can interpolate values the
+  built-in texts do not expose. Both options also exist per context.
 - The built-in English/German copy is unchanged.
 - `resolveRequestLanguage` keeps languages the plugin ships no copy for (a `fa`
   request no longer becomes `en` before the templates see it); the texts
@@ -60,7 +61,7 @@ Also listed in the migration table in the README, which has the full list:
 ## Internationalisation
 
 - **The plugin no longer adds languages to the admin panel.** Previously it
-  injected German *and* English into `config.i18n.supportedLanguages`, which
+  injected German _and_ English into `config.i18n.supportedLanguages`, which
   added two languages to apps that had configured neither. It now merges its
   copy into the languages the app already supports — German for `de`, English
   for every other language — and passes `supportedLanguages` through untouched.
@@ -70,12 +71,12 @@ Also listed in the migration table in the README, which has the full list:
 
 ## Packaging
 
-- **`@payloadcms/translations` moved from `dependencies` to
-  `peerDependencies`** (`^3.0.0`, the same range as the plugin's `payload`
-  peer). A host app must own exactly one copy of it; a plugin that bundles its
-  own risks two copies in the tree. The lockfile does not change: pnpm's
-  `autoInstallPeers` already resolves the peer at the identical specifier and
-  version (`3.82.1`), which is why `pnpm install --frozen-lockfile` still passes.
+- **`@payloadcms/translations` moved from `dependencies` to `peerDependencies`**
+  (`^3.0.0`, the same range as the plugin's `payload` peer). A host app must own
+  exactly one copy of it; a plugin that bundles its own risks two copies in the
+  tree. The lockfile does not change: pnpm's `autoInstallPeers` already resolves
+  the peer at the identical specifier and version (`3.82.1`), which is why
+  `pnpm install --frozen-lockfile` still passes.
 
 ## Non-MongoDB adapters
 
@@ -91,8 +92,8 @@ Also listed in the migration table in the README, which has the full list:
 ## Client IP headers
 
 - Vercel auto-detection is documented as **one example topology**, not a
-  guarantee: README content that applies to Vercel is labelled `Example:
-  Vercel`.
+  guarantee: README content that applies to Vercel is labelled
+  `Example: Vercel`.
 - The startup warning now covers **every** configured header that nothing in the
   current runtime is known to overwrite — including `x-vercel-forwarded-for` on
   a deployment that is not Vercel, and custom headers such as
