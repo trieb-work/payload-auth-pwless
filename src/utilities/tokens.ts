@@ -100,45 +100,6 @@ export async function verifyMagicLinkToken(
 }
 
 /**
- * Signs a short-lived JWT for WebAuthn challenge storage (5 minutes).
- *
- * Kept for the 0.2.0 passkey flow until it moves to server-side challenges in
- * the passkey layer of this stack.
- */
-export async function signChallengeToken(
-  challenge: string,
-  userId?: string,
-  secret?: string,
-): Promise<string> {
-  return new SignJWT({
-    challenge,
-    purpose: 'webauthn-challenge',
-    userId,
-  })
-    .setProtectedHeader({ alg: 'HS256', typ: 'JWT' })
-    .setIssuedAt()
-    .setExpirationTime('5m')
-    .sign(getPurposeKey('webauthn-challenge', secret))
-}
-
-/**
- * Verifies a WebAuthn challenge token and returns the challenge string.
- */
-export async function verifyChallengeToken(
-  token: string,
-  secret?: string,
-): Promise<{ challenge: string; userId?: string }> {
-  const { payload } = await jwtVerify(token, getPurposeKey('webauthn-challenge', secret))
-  if (payload.purpose !== 'webauthn-challenge') {
-    throw new Error('Invalid token purpose')
-  }
-  return {
-    challenge: payload.challenge as string,
-    userId: payload.userId as string | undefined,
-  }
-}
-
-/**
  * Claims carried through the OAuth `state` round-trip.
  */
 export interface OAuthStateClaims {

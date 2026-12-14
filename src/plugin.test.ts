@@ -139,6 +139,7 @@ describe('authPlugin config transformation', () => {
         'post:/auth/webauthn/authenticate-options',
         'post:/auth/webauthn/authenticate-verify',
         'get:/auth/webauthn/credentials',
+        'patch:/auth/webauthn/credentials/:id',
         'delete:/auth/webauthn/credentials/:id',
         'post:/auth/refresh',
         'post:/auth/logout',
