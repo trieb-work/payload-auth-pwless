@@ -16,8 +16,9 @@ import {
 } from '../utilities/loginGuard'
 import { asLoosePayload } from '../utilities/loosePayload'
 import { issuePayloadSession } from '../utilities/nativeSession'
-import { consumeRateLimit, rateLimitHeaders } from '../utilities/rateLimiter'
+import { consumeRateLimit, hashRateLimitKey, rateLimitHeaders } from '../utilities/rateLimiter'
 import { buildMagicLinkUrl } from '../utilities/requestOrigin'
+import { applyResponseFloor } from '../utilities/responseTiming'
 import { hashToken, signMagicLinkToken, verifyMagicLinkToken } from '../utilities/tokens'
 import { sanitizeString, validateEmail, validateToken } from '../utilities/validation'
 
@@ -38,29 +39,55 @@ const GENERIC_MAGIC_LINK_ERROR = {
 }
 
 /**
+ * Truncated hash used in log lines so audit output never contains a raw email
+ * address. Correlatable within one log stream, not reversible.
+ */
+function emailReference(email: string): string {
+  return hashRateLimitKey(email).slice(0, 12)
+}
+
+/**
  * Creates the magic link endpoints:
  * - POST /api/auth/magic-link/request — emails a single-use login link
  * - POST /api/auth/magic-link/verify  — consumes the link and starts a session
  */
 export function createMagicLinkEndpoints(options: ResolvedAuthPluginOptions): Endpoint[] {
   const contextNames = Object.keys(options.contexts)
+  const clientIpOptions = {
+    forwardedForIndex: options.rateLimit.forwardedForIndex,
+    headers: options.rateLimit.clientIpHeaders,
+  }
 
   return [
     {
       handler: async (req: PayloadRequest) => {
         const { payload } = req
+        const startedAt = Date.now()
+
+        // Every generic outcome goes through the same floor: the email
+        // round-trip makes the allowed path measurably slower, and answering
+        // both paths no earlier than the floor hides that difference for
+        // providers that answer quickly (see `magicLink.minResponseMs`).
+        const finish = async (): Promise<Response> => {
+          await applyResponseFloor(startedAt, options.magicLink.minResponseMs)
+          return authJson(GENERIC_MAGIC_LINK_RESPONSE)
+        }
 
         const ipLimit = await consumeRateLimit({
           collection: options.rateLimitSlug,
-          identifier: `magic-link:request:${getClientIdentifier(req)}`,
+          enabled: options.rateLimit.enabled,
+          identifier: `magic-link:request:${getClientIdentifier(req, clientIpOptions)}`,
           max: options.rateLimit.magicLinkRequestPerIp.max,
           payload,
           req,
           windowSeconds: options.rateLimit.magicLinkRequestPerIp.windowSeconds,
         })
 
-        if (options.rateLimit.enabled && !ipLimit.allowed) {
-          payload.logger.warn({ clientIp: getClientIp(req) }, 'Magic link request rate limited')
+        if (!ipLimit.allowed) {
+          payload.logger.warn(
+            { clientIp: getClientIp(req, clientIpOptions) },
+            'Magic link request rate limited',
+          )
           return authJson(
             { error: 'Too many requests. Please try again later.' },
             { headers: rateLimitHeaders(ipLimit), status: 429 },
@@ -99,6 +126,7 @@ export function createMagicLinkEndpoints(options: ResolvedAuthPluginOptions): En
         // itself is not an existence oracle.
         const emailLimit = await consumeRateLimit({
           collection: options.rateLimitSlug,
+          enabled: options.rateLimit.enabled,
           identifier: `magic-link:request:email:${email}`,
           max: options.rateLimit.magicLinkRequestPerEmail.max,
           payload,
@@ -106,8 +134,11 @@ export function createMagicLinkEndpoints(options: ResolvedAuthPluginOptions): En
           windowSeconds: options.rateLimit.magicLinkRequestPerEmail.windowSeconds,
         })
 
-        if (options.rateLimit.enabled && !emailLimit.allowed) {
-          payload.logger.warn({ email }, 'Magic link request rate limited (per address)')
+        if (!emailLimit.allowed) {
+          payload.logger.warn(
+            { emailRef: emailReference(email) },
+            'Magic link request rate limited (per address)',
+          )
           return authJson(
             { error: 'Too many requests. Please try again later.' },
             { headers: rateLimitHeaders(emailLimit), status: 429 },
@@ -124,16 +155,19 @@ export function createMagicLinkEndpoints(options: ResolvedAuthPluginOptions): En
           })
 
           if (!lookup.user || lookup.reason === 'unknown-user') {
-            payload.logger.warn({ email, reason: lookup.reason }, 'Magic link request not sent')
-            return authJson(GENERIC_MAGIC_LINK_RESPONSE)
+            payload.logger.warn(
+              { emailRef: emailReference(email), reason: lookup.reason },
+              'Magic link request not sent',
+            )
+            return await finish()
           }
 
           if (lookup.reason !== 'allowed' && lookup.reason !== 'created') {
             payload.logger.warn(
-              { email, reason: lookup.reason, userId: lookup.user.id },
+              { emailRef: emailReference(email), reason: lookup.reason, userId: lookup.user.id },
               'Magic link request denied by access rules',
             )
-            return authJson(GENERIC_MAGIC_LINK_RESPONSE)
+            return await finish()
           }
 
           const user = lookup.user
@@ -141,7 +175,10 @@ export function createMagicLinkEndpoints(options: ResolvedAuthPluginOptions): En
 
           const token = await signMagicLinkToken(
             { applicationContext, email: String(user.email) },
-            options.tokens.magicLinkValidity,
+            {
+              secret: payload.secret,
+              validitySeconds: options.tokens.magicLinkValidity,
+            },
           )
 
           // Only the hash is persisted: a leaked database must not yield a
@@ -157,6 +194,7 @@ export function createMagicLinkEndpoints(options: ResolvedAuthPluginOptions): En
               tokenHash: hashToken(token),
               user: userId,
             },
+            req,
           })
 
           const url = buildMagicLinkUrl({ context: applicationContext, options, req, token })
@@ -186,10 +224,13 @@ export function createMagicLinkEndpoints(options: ResolvedAuthPluginOptions): En
         } catch (error) {
           // Never surface mail/database failures: the response must stay
           // identical for every input.
-          payload.logger.error({ email, err: error }, 'Magic link request failed')
+          payload.logger.error(
+            { emailRef: emailReference(email), err: error },
+            'Magic link request failed',
+          )
         }
 
-        return authJson(GENERIC_MAGIC_LINK_RESPONSE)
+        return await finish()
       },
       method: 'post',
       path: '/auth/magic-link/request',
@@ -200,14 +241,15 @@ export function createMagicLinkEndpoints(options: ResolvedAuthPluginOptions): En
 
         const ipLimit = await consumeRateLimit({
           collection: options.rateLimitSlug,
-          identifier: `magic-link:verify:${getClientIdentifier(req)}`,
+          enabled: options.rateLimit.enabled,
+          identifier: `magic-link:verify:${getClientIdentifier(req, clientIpOptions)}`,
           max: options.rateLimit.magicLinkVerifyPerIp.max,
           payload,
           req,
           windowSeconds: options.rateLimit.magicLinkVerifyPerIp.windowSeconds,
         })
 
-        if (options.rateLimit.enabled && !ipLimit.allowed) {
+        if (!ipLimit.allowed) {
           return authJson(
             { error: 'Too many requests. Please try again later.' },
             { headers: rateLimitHeaders(ipLimit), status: 429 },
@@ -229,7 +271,7 @@ export function createMagicLinkEndpoints(options: ResolvedAuthPluginOptions): En
         const token = body.token as string
 
         try {
-          const claims = await verifyMagicLinkToken(token)
+          const claims = await verifyMagicLinkToken(token, payload.secret)
 
           // Atomic, single-use consumption. The conditional update only matches
           // a token that is unconsumed and unexpired, so two parallel clicks on
@@ -262,6 +304,7 @@ export function createMagicLinkEndpoints(options: ResolvedAuthPluginOptions): En
             return authJson(GENERIC_MAGIC_LINK_ERROR, { status: 401 })
           }
 
+          // The user comes from the token record, never from the token claims.
           const userId =
             typeof record.user === 'object' && record.user !== null ?
               String(record.user.id)
@@ -271,6 +314,7 @@ export function createMagicLinkEndpoints(options: ResolvedAuthPluginOptions): En
             id: userId,
             collection: options.usersSlug,
             depth: 1,
+            req,
           })
 
           // Access rules may have changed between request and click.
@@ -300,7 +344,7 @@ export function createMagicLinkEndpoints(options: ResolvedAuthPluginOptions): En
             (!user.firstName || !user.lastName || !user.onboardingComplete)
 
           payload.logger.info(
-            { clientIp: getClientIp(req), userId },
+            { clientIp: getClientIp(req, clientIpOptions), userId },
             'Magic link verification successful',
           )
 

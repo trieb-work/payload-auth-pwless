@@ -66,8 +66,11 @@ function harness(args: { role?: string; users?: MockDoc[] } = {}): Harness {
   ;(payload as unknown as { sendEmail: unknown }).sendEmail = sendEmail
 
   const user = {
+    // Payload sets `collection` on every authenticated user; the plugin checks
+    // it to avoid cross-collection id confusion.
     id: 'user-1',
     name: 'Sabine Staff',
+    collection: 'users',
     email: 'staff@example.com',
     firstName: 'Sabine',
     role: args.role ?? 'admin',
@@ -283,12 +286,29 @@ describe('passkey registration verification', () => {
       request(h, {
         body: { response: { id: 'credential-1' } },
         headers: challengeHeaders(challengeId),
-        user: { id: 'user-2', email: 'other@example.com', role: 'admin' },
+        user: { id: 'user-2', collection: 'users', email: 'other@example.com', role: 'admin' },
       }),
     )
 
     expect(response.status).toBe(400)
     expect(h.store['webauthn-credentials']).toHaveLength(0)
+  })
+
+  it('rejects a session from another auth collection', async () => {
+    const h = harness()
+    const handlers = endpoints()
+
+    const response = await handlers.registerOptions(
+      request(h, {
+        // Same numeric/string id, different collection: without the collection
+        // check this would attach a credential to the users document with the
+        // same id.
+        user: { id: 'user-1', collection: 'customers', email: 'shopper@example.com' },
+      }),
+    )
+
+    expect(response.status).toBe(401)
+    expect(h.store['webauthn-challenges']).toHaveLength(0)
   })
 
   it('rejects a missing challenge cookie', async () => {

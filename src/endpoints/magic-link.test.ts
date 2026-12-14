@@ -20,7 +20,12 @@ afterAll(() => {
   vi.unstubAllEnvs()
 })
 
-const baseOptions = resolveOptions({ serverURL: 'http://localhost:3006' })
+// `minResponseMs` is disabled for most tests so the suite stays fast; the floor
+// itself is covered by its own test below.
+const baseOptions = resolveOptions({
+  magicLink: { minResponseMs: 0 },
+  serverURL: 'http://localhost:3006',
+})
 
 function endpoints(options = baseOptions) {
   const created = createMagicLinkEndpoints(options)
@@ -114,6 +119,7 @@ describe('magic link request', () => {
   it('honours the role allowlist', async () => {
     const options = resolveOptions({
       access: { allowedRoles: ['admin'] },
+      magicLink: { minResponseMs: 0 },
       serverURL: 'http://localhost:3006',
     })
     const h = harness({ role: 'editor' })
@@ -129,6 +135,7 @@ describe('magic link request', () => {
   it('honours the domain allowlist', async () => {
     const options = resolveOptions({
       access: { allowedDomains: ['example.com'] },
+      magicLink: { minResponseMs: 0 },
       serverURL: 'http://localhost:3006',
     })
     const h = harness({ email: 'user@evil.test' })
@@ -150,7 +157,7 @@ describe('magic link request', () => {
 
   it('creates an account when autoCreateUsers is enabled', async () => {
     const options = resolveOptions({
-      magicLink: { autoCreateUsers: true },
+      magicLink: { autoCreateUsers: true, minResponseMs: 0 },
       serverURL: 'http://localhost:3006',
     })
     const h = harness()
@@ -187,6 +194,22 @@ describe('magic link request', () => {
     expect(first.status).toBe(200)
     expect(second.status).toBe(200)
     expect(third.status).toBe(429)
+  })
+
+  it('can hold a response floor so timing does not leak existence', async () => {
+    const options = resolveOptions({
+      magicLink: { minResponseMs: 120 },
+      serverURL: 'http://localhost:3006',
+    })
+    const h = harness()
+    const handlers = endpoints(options)
+
+    const startedAt = Date.now()
+    await handlers.request(req(h, { email: 'nobody@example.com' }, '10.0.3.1'))
+    const elapsed = Date.now() - startedAt
+
+    expect(elapsed).toBeGreaterThanOrEqual(110)
+    expect(h.sendEmail).not.toHaveBeenCalled()
   })
 
   it('rate limits per client IP', async () => {
@@ -303,11 +326,15 @@ describe('magic link verification', () => {
     const h = harness({ role: 'editor' })
     const options = resolveOptions({
       access: { allowedRoles: ['admin'] },
+      magicLink: { minResponseMs: 0 },
       serverURL: 'http://localhost:3006',
     })
 
     // Issue the token with the role still granted, then remove the role.
-    const permissive = resolveOptions({ serverURL: 'http://localhost:3006' })
+    const permissive = resolveOptions({
+      magicLink: { minResponseMs: 0 },
+      serverURL: 'http://localhost:3006',
+    })
     const token = await requestToken(h, permissive)
 
     const handlers = endpoints(options)
@@ -325,10 +352,11 @@ describe('magic link verification', () => {
     // token can never be mistaken for a Payload auth token.
     const { jwtVerify } = await import('jose')
     const { createHash } = await import('crypto')
-    const { payload: mockPayload } = h as unknown as { payload: MockPayload }
-    const sameKey = createHash('sha256').update(`${process.env.PAYLOAD_SECRET}:magic-link`).digest()
+    const payloadAuthKey = new TextEncoder().encode(String(h.payload.secret))
+    const sameKey = createHash('sha256')
+      .update(`${String(h.payload.secret)}:magic-link`)
+      .digest()
     const otherKey = createHash('sha256').update('other-purpose-key').digest()
-    const payloadAuthKey = new TextEncoder().encode(String(mockPayload.secret))
 
     await expect(jwtVerify(token, sameKey)).resolves.toBeDefined()
     await expect(jwtVerify(token, otherKey)).rejects.toThrow()

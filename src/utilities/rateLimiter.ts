@@ -17,6 +17,11 @@ import { asLoosePayload } from './loosePayload'
  * MongoDB adapter. Other adapters fall back to a read-then-write implementation
  * which is approximate under concurrency but still enforces the limit to within
  * a small number of requests.
+ *
+ * If the counter store itself fails, the limiter degrades to a per-instance
+ * in-memory window instead of allowing everything: a database hiccup must not
+ * turn into "no limits at all", and it must not lock everybody out of login
+ * either.
  */
 export interface RateLimitResult {
   allowed: boolean
@@ -47,6 +52,33 @@ interface MongooseConnectionLike {
       collection: (name: string) => MongoCollectionLike
     }
   }
+}
+
+/**
+ * Per-instance fallback used only when the counter store is unavailable.
+ * Bounded so a long outage cannot grow the process unboundedly.
+ */
+const FALLBACK_WINDOW_LIMIT = 5000
+const fallbackCounters = new Map<string, { count: number; resetAt: number }>()
+
+function consumeFallback(key: string, windowMs: number, nowMs: number): number {
+  if (fallbackCounters.size > FALLBACK_WINDOW_LIMIT) {
+    for (const [entryKey, entry] of fallbackCounters) {
+      if (nowMs > entry.resetAt) {
+        fallbackCounters.delete(entryKey)
+      }
+    }
+  }
+
+  const existing = fallbackCounters.get(key)
+
+  if (!existing || nowMs > existing.resetAt) {
+    fallbackCounters.set(key, { count: 1, resetAt: nowMs + windowMs })
+    return 1
+  }
+
+  existing.count += 1
+  return existing.count
 }
 
 /**
@@ -82,13 +114,15 @@ function getMongoCollection(payload: Payload, collection: string): MongoCollecti
  */
 export async function consumeRateLimit(args: {
   collection: string
+  /** Set to `false` to skip the limiter entirely (no counter write). */
+  enabled?: boolean
   identifier: string
   max: number
   payload: Payload
   req?: PayloadRequest
   windowSeconds: number
 }): Promise<RateLimitResult> {
-  const { collection, identifier, max, payload, req, windowSeconds } = args
+  const { collection, enabled = true, identifier, max, payload, req, windowSeconds } = args
 
   const nowMs = Date.now()
   const windowMs = Math.max(1, windowSeconds) * 1000
@@ -97,6 +131,11 @@ export async function consumeRateLimit(args: {
   const expiresAt = new Date(windowEndsAtMs)
   const retryAfterSeconds = Math.max(1, Math.ceil((windowEndsAtMs - nowMs) / 1000))
   const key = `${hashRateLimitKey(identifier)}:${windowIndex}`
+
+  if (!enabled) {
+    // Rate limiting is switched off: do not write a counter we never read.
+    return { allowed: true, limit: max, remaining: max, retryAfterSeconds }
+  }
 
   let count = 1
 
@@ -117,14 +156,16 @@ export async function consumeRateLimit(args: {
 
       count = typeof doc?.count === 'number' && doc.count > 0 ? doc.count : 1
     } catch (error) {
-      // A broken limiter must not take the login flow down. Log and allow:
-      // losing the limiter is a availability/abuse tradeoff, blocking every
-      // login on a transient database hiccup is worse.
       payload.logger.error({ err: error, key }, 'Rate limit counter update failed')
-      return { allowed: true, limit: max, remaining: max, retryAfterSeconds }
+      count = consumeFallback(key, windowMs, nowMs)
     }
   } else {
-    count = await consumeWithLocalApi({ collection, expiresAt, key, payload, req })
+    try {
+      count = await consumeWithLocalApi({ collection, expiresAt, key, payload, req })
+    } catch (error) {
+      payload.logger.error({ err: error, key }, 'Rate limit counter update failed')
+      count = consumeFallback(key, windowMs, nowMs)
+    }
   }
 
   const remaining = Math.max(0, max - count)
@@ -187,7 +228,7 @@ async function consumeWithLocalApi(args: {
 }
 
 /**
- * Builds the standard rate limit response body/headers for a blocked request.
+ * Builds the standard rate limit response headers for a blocked request.
  */
 export function rateLimitHeaders(result: RateLimitResult): Record<string, string> {
   return {

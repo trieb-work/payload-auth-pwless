@@ -89,6 +89,12 @@ export function AdminMagicLinkLogin(props: AdminMagicLinkLoginProps) {
     const controller = new AbortController()
     setIsVerifying(true)
 
+    // The token is single-use and short-lived, but it does not belong in the
+    // address bar, the browser history or the `Referer` of later requests.
+    if (typeof window !== 'undefined') {
+      window.history.replaceState(null, '', window.location.pathname)
+    }
+
     fetch('/api/auth/magic-link/verify', {
       body: JSON.stringify({ token }),
       headers: { 'Content-Type': 'application/json' },

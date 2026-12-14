@@ -15,9 +15,27 @@ describe('getClientIp', () => {
     expect(getClientIp(req)).toBe('203.0.113.50')
   })
 
-  it('should return first IP from comma-separated x-forwarded-for', () => {
+  it('uses the right-most x-forwarded-for entry by default', () => {
+    // The right-most entry is the one the closest proxy appended; the entries
+    // in front of it are client-claimed and must not select the rate limit
+    // bucket.
     const req = mockRequest({ 'x-forwarded-for': '203.0.113.50, 70.41.3.18, 150.172.238.178' })
-    expect(getClientIp(req)).toBe('203.0.113.50')
+    expect(getClientIp(req)).toBe('150.172.238.178')
+  })
+
+  it('can be told to trust the client-claimed first entry', () => {
+    const req = mockRequest({ 'x-forwarded-for': '203.0.113.50, 150.172.238.178' })
+    expect(getClientIp(req, { forwardedForIndex: 'first' })).toBe('203.0.113.50')
+  })
+
+  it('trusts no header at all when the header list is empty', () => {
+    const req = mockRequest({ 'x-forwarded-for': '203.0.113.50', 'x-real-ip': '203.0.113.51' })
+    expect(getClientIp(req, { headers: [] })).toBeUndefined()
+  })
+
+  it('ignores header values that are not IP addresses', () => {
+    const req = mockRequest({ 'x-forwarded-for': 'not-an-ip' })
+    expect(getClientIp(req)).toBeUndefined()
   })
 
   it('should trim whitespace from IP', () => {

@@ -38,7 +38,7 @@ describe('magic link tokens', () => {
   it('carries email, context, jti and an expiry', async () => {
     const token = await signMagicLinkToken(
       { applicationContext: 'backoffice', email: 'sabine@example.com' },
-      900,
+      { validitySeconds: 900 },
     )
 
     const claims = await verifyMagicLinkToken(token)
@@ -51,10 +51,10 @@ describe('magic link tokens', () => {
 
   it('issues a unique jti per token', async () => {
     const first = await verifyMagicLinkToken(
-      await signMagicLinkToken({ email: 'a@example.com' }, 900),
+      await signMagicLinkToken({ email: 'a@example.com' }, { validitySeconds: 900 }),
     )
     const second = await verifyMagicLinkToken(
-      await signMagicLinkToken({ email: 'a@example.com' }, 900),
+      await signMagicLinkToken({ email: 'a@example.com' }, { validitySeconds: 900 }),
     )
 
     expect(first.jti).not.toBe(second.jti)
@@ -65,7 +65,7 @@ describe('magic link tokens', () => {
 
     try {
       vi.setSystemTime(new Date('2026-01-01T00:00:00Z'))
-      const token = await signMagicLinkToken({ email: 'a@example.com' }, 60)
+      const token = await signMagicLinkToken({ email: 'a@example.com' }, { validitySeconds: 60 })
 
       vi.setSystemTime(new Date('2026-01-01T00:05:00Z'))
 
@@ -76,13 +76,13 @@ describe('magic link tokens', () => {
   })
 
   it('is signed with a purpose-bound key, not with the raw app secret', async () => {
-    const token = await signMagicLinkToken({ email: 'a@example.com' }, 900)
+    const token = await signMagicLinkToken({ email: 'a@example.com' }, { validitySeconds: 900 })
 
     await expect(jwtVerify(token, new TextEncoder().encode(RAW_SECRET))).rejects.toThrow()
   })
 
   it('rejects a token that was tampered with', async () => {
-    const token = await signMagicLinkToken({ email: 'a@example.com' }, 900)
+    const token = await signMagicLinkToken({ email: 'a@example.com' }, { validitySeconds: 900 })
     const [header, , signature] = token.split('.')
     const forgedPayload = Buffer.from(
       JSON.stringify({ email: 'attacker@example.com', purpose: 'magic-link' }),
@@ -104,9 +104,9 @@ describe('magic link tokens', () => {
     vi.stubEnv('PAYLOAD_SECRET', '')
 
     try {
-      await expect(signMagicLinkToken({ email: 'a@example.com' }, 900)).rejects.toThrow(
-        'PAYLOAD_SECRET environment variable is required',
-      )
+      await expect(
+        signMagicLinkToken({ email: 'a@example.com' }, { validitySeconds: 900 }),
+      ).rejects.toThrow('PAYLOAD_SECRET environment variable is required')
     } finally {
       vi.stubEnv('PAYLOAD_SECRET', RAW_SECRET)
     }
@@ -131,7 +131,7 @@ describe('OAuth state tokens', () => {
   })
 
   it('rejects a magic link token presented as OAuth state', async () => {
-    const token = await signMagicLinkToken({ email: 'a@example.com' }, 900)
+    const token = await signMagicLinkToken({ email: 'a@example.com' }, { validitySeconds: 900 })
 
     await expect(verifyOAuthState(token)).rejects.toThrow()
   })

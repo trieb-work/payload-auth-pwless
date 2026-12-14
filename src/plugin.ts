@@ -17,6 +17,7 @@ import { createOnboardingEndpoints } from './endpoints/onboarding'
 import { createRefreshEndpoints } from './endpoints/refresh'
 import { createWebAuthnEndpoints } from './endpoints/webauthn'
 import { buildUserFields } from './fields/userFields'
+import { createBeforeLoginAccessGuard } from './hooks/accessGuard'
 import { createTrackLastLoginHook } from './hooks/afterLogin'
 import { pluginTranslations } from './i18n/translations'
 import { resolveOptions } from './types'
@@ -47,6 +48,17 @@ export const authPlugin = (pluginOptions: PayloadAuthPluginConfig = {}): Plugin 
 
   return (incomingConfig: Config): Config => {
     const config = { ...incomingConfig }
+
+    // An app (or another plugin) may have disabled Payload's local strategy.
+    // Native sessions require it, so it is overridden — but the operator is
+    // told about it on init instead of silently getting a different auth setup.
+    const incomingUsersAuth = incomingConfig.collections?.find(
+      (collection) => collection.slug === options.usersSlug,
+    )?.auth
+    const hadDisabledLocalStrategy =
+      typeof incomingUsersAuth === 'object' &&
+      incomingUsersAuth !== null &&
+      Boolean((incomingUsersAuth as { disableLocalStrategy?: unknown }).disableLocalStrategy)
 
     // Resolve the admin route from the Payload config — used as the default
     // post-login redirect target across all auth flows.
@@ -102,6 +114,12 @@ export const authPlugin = (pluginOptions: PayloadAuthPluginConfig = {}): Plugin 
     config.onInit = async (payload) => {
       if (typeof previousOnInit === 'function') {
         await previousOnInit(payload)
+      }
+
+      if (hadDisabledLocalStrategy) {
+        payload.logger.warn(
+          "authPlugin re-enabled Payload's local auth strategy (auth.disableLocalStrategy was set on the users collection). Native sessions, refresh and logout depend on it, and access.allowedRoles/allowedDomains are enforced for every login through the beforeLogin hook.",
+        )
       }
 
       await ensureTtlIndexes(payload, [
@@ -264,6 +282,10 @@ function extendUsersCollection(
         ...(existingHooks.afterLogin || []),
         createTrackLastLoginHook(options.usersSlug),
       ],
+      // Applies the access allowlist to *every* login, including Payload's own
+      // email+password login and the password-reset flow, and also runs for the
+      // magic link and passkey sessions this plugin creates.
+      beforeLogin: [...(existingHooks.beforeLogin || []), createBeforeLoginAccessGuard(options)],
     },
   }
 }

@@ -5,6 +5,7 @@ import { generatePayloadCookie } from 'payload/shared'
 
 import type { ResolvedAuthPluginOptions } from '../types'
 
+import { isSessionUserForCollection } from '../utilities/access'
 import { asCollectionSlug } from '../utilities/collectionSlug'
 import { authJson } from '../utilities/cookies'
 import { getClientIdentifier, getClientIp } from '../utilities/getClientIp'
@@ -24,6 +25,11 @@ import { consumeRateLimit, rateLimitHeaders } from '../utilities/rateLimiter'
  * ~15 minutes later. There is exactly one token format now: Payload's.
  */
 export function createRefreshEndpoints(options: ResolvedAuthPluginOptions): Endpoint[] {
+  const clientIpOptions = {
+    forwardedForIndex: options.rateLimit.forwardedForIndex,
+    headers: options.rateLimit.clientIpHeaders,
+  }
+
   return [
     {
       handler: async (req: PayloadRequest) => {
@@ -31,14 +37,15 @@ export function createRefreshEndpoints(options: ResolvedAuthPluginOptions): Endp
 
         const limit = await consumeRateLimit({
           collection: options.rateLimitSlug,
-          identifier: `refresh:${getClientIdentifier(req)}`,
+          enabled: options.rateLimit.enabled,
+          identifier: `refresh:${getClientIdentifier(req, clientIpOptions)}`,
           max: 120,
           payload,
           req,
           windowSeconds: 60,
         })
 
-        if (options.rateLimit.enabled && !limit.allowed) {
+        if (!limit.allowed) {
           return authJson(
             { error: 'Too many requests. Please try again later.' },
             { headers: rateLimitHeaders(limit), status: 429 },
@@ -48,7 +55,7 @@ export function createRefreshEndpoints(options: ResolvedAuthPluginOptions): Endp
         // Refresh keeps the session alive that the caller already has. Without
         // a (still valid) token there is nothing to refresh — Payload's own
         // endpoint behaves the same way.
-        if (!req.user) {
+        if (!isSessionUserForCollection(req.user, options.usersSlug)) {
           return authJson({ error: 'Authentication required' }, { status: 401 })
         }
 
@@ -76,7 +83,7 @@ export function createRefreshEndpoints(options: ResolvedAuthPluginOptions): Endp
           })
 
           payload.logger.info(
-            { clientIp: getClientIp(req), userId: req.user.id },
+            { clientIp: getClientIp(req, clientIpOptions), userId: req.user?.id },
             'Token refresh successful',
           )
 

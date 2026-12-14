@@ -2,6 +2,7 @@ import type { Endpoint, PayloadRequest } from 'payload'
 
 import type { ResolvedAuthPluginOptions } from '../types'
 
+import { isSessionUserForCollection } from '../utilities/access'
 import { asLoosePayload } from '../utilities/loosePayload'
 import { validateOnboardingRequest } from '../utilities/validation'
 
@@ -13,11 +14,15 @@ export function createOnboardingEndpoints(options: ResolvedAuthPluginOptions): E
   return [
     {
       handler: async (req: PayloadRequest) => {
-        const { payload, user } = req
+        const { payload } = req
 
-        if (!user) {
+        // The session must belong to this plugin's users collection: Payload
+        // authenticates every auth collection through the same strategy list.
+        if (!isSessionUserForCollection(req.user, options.usersSlug)) {
           return Response.json({ error: 'Authentication required' }, { status: 401 })
         }
+
+        const user = req.user as unknown as Record<string, unknown>
 
         let body: unknown
         try {

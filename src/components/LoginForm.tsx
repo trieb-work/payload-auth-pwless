@@ -256,6 +256,11 @@ export function LoginForm({
       setIsLoading(true)
       setError(null)
 
+      // Keep the single-use token out of the address bar and browser history.
+      if (typeof window !== 'undefined') {
+        window.history.replaceState(null, '', window.location.pathname)
+      }
+
       try {
         const res = await fetch('/api/auth/magic-link/verify', {
           body: JSON.stringify({ token }),
@@ -525,6 +530,7 @@ export function LoginForm({
               {copy.firstNameLabel}
             </label>
             <input
+              aria-label={copy.firstNameLabel}
               className="payload-auth-input"
               data-testid="onboarding-first-name"
               disabled={isLoading}
@@ -541,6 +547,7 @@ export function LoginForm({
               {copy.lastNameLabel}
             </label>
             <input
+              aria-label={copy.lastNameLabel}
               className="payload-auth-input"
               data-testid="onboarding-last-name"
               disabled={isLoading}
@@ -622,6 +629,7 @@ export function LoginForm({
               {copy.emailLabel}
             </label>
             <input
+              aria-label={copy.emailLabel}
               autoComplete="email webauthn"
               className="payload-auth-input"
               data-testid="login-email"

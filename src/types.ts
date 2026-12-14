@@ -211,6 +211,18 @@ export interface MagicLinkConfig {
    * `contexts.<name>.loginPath`. Useful for host-based routing setups.
    */
   getLoginPath?: (args: { context?: string; host?: null | string }) => string
+  /**
+   * Minimum time the request endpoint takes before answering, in milliseconds.
+   *
+   * The response body is identical for existing, unknown and disallowed
+   * addresses, but the allowed path additionally sends an email, which takes
+   * measurably longer. This floor flattens that difference for mail providers
+   * that answer faster than the floor. It is a mitigation, not a guarantee: a
+   * slow provider still leaks timing, so send mail through a queue if your
+   * threat model includes address enumeration.
+   * @default 400
+   */
+  minResponseMs?: number
 }
 
 /**
@@ -319,8 +331,26 @@ export interface RateLimitRule {
  * (unlike in-memory counters, which reset on every cold start).
  */
 export interface RateLimitConfig {
+  /**
+   * Headers consulted for the client IP, in order of trust. Only headers your
+   * edge or proxy overwrites are trustworthy — a client can send all of them
+   * itself. Set this to an empty array on a deployment without a sanitizing
+   * proxy: all clients then share one bucket, which is safer than handing an
+   * attacker a fresh bucket per request.
+   * @default ['x-vercel-forwarded-for', 'cf-connecting-ip', 'x-real-ip', 'x-forwarded-for']
+   */
+  clientIpHeaders?: string[]
   /** Turn rate limiting off (not recommended in production). @default true */
   enabled?: boolean
+  /**
+   * Which entry of a comma-separated `x-forwarded-for` to use: the value the
+   * closest proxy appended (`'last'`) or the client-claimed first entry
+   * (`'first'`). `'last'` is the safe default — with
+   * `proxy_add_x_forwarded_for` the right-most entry is the address the proxy
+   * actually saw.
+   * @default 'last'
+   */
+  forwardedForIndex?: 'first' | 'last'
   /**
    * Magic link requests per email address.
    * @default { max: 3, windowSeconds: 900 }
@@ -590,7 +620,7 @@ export interface ResolvedAuthPluginOptions {
   enableOnboarding: boolean
   enableWebAuthn: boolean
   magicLink: Pick<MagicLinkConfig, 'allowUser' | 'getLoginPath'> &
-    Required<Pick<MagicLinkConfig, 'autoCreateUsers'>>
+    Required<Pick<MagicLinkConfig, 'autoCreateUsers' | 'minResponseMs'>>
   magicLinkTokensSlug: string
   oauth: OAuthConfig & Required<Pick<OAuthConfig, 'autoCreateUsers'>>
   /**
@@ -600,6 +630,8 @@ export interface ResolvedAuthPluginOptions {
   onboardingPath:
     ((args: { context?: string; host?: null | string }) => string) | string | undefined
   rateLimit: {
+    clientIpHeaders: string[]
+    forwardedForIndex: 'first' | 'last'
     magicLinkRequestPerEmail: RateLimitRule
     magicLinkRequestPerIp: RateLimitRule
     magicLinkVerifyPerIp: RateLimitRule
@@ -609,6 +641,8 @@ export interface ResolvedAuthPluginOptions {
   } & Required<
     Omit<
       RateLimitConfig,
+      | 'clientIpHeaders'
+      | 'forwardedForIndex'
       | 'magicLinkRequestPerEmail'
       | 'magicLinkRequestPerIp'
       | 'magicLinkVerifyPerIp'
@@ -637,6 +671,23 @@ export interface ResolvedAuthPluginOptions {
  * Default rate limits. Deliberately conservative: a small staff site never
  * hits these, a scripted client does.
  */
+/**
+ * Headers consulted for the client IP by default, in order of trust. See
+ * `RateLimitConfig.clientIpHeaders`.
+ */
+export const DEFAULT_CLIENT_IP_HEADERS = [
+  'x-vercel-forwarded-for',
+  'cf-connecting-ip',
+  'x-real-ip',
+  'x-forwarded-for',
+]
+
+/**
+ * Default floor for the magic link request response time. See
+ * `MagicLinkConfig.minResponseMs`.
+ */
+export const DEFAULT_MAGIC_LINK_MIN_RESPONSE_MS = 400
+
 export const DEFAULT_RATE_LIMITS = {
   magicLinkRequestPerEmail: { max: 3, windowSeconds: 15 * 60 },
   magicLinkRequestPerIp: { max: 10, windowSeconds: 15 * 60 },
@@ -719,6 +770,7 @@ export function resolveOptions(opts: PayloadAuthPluginConfig = {}): ResolvedAuth
       allowUser: opts.magicLink?.allowUser,
       autoCreateUsers: opts.magicLink?.autoCreateUsers ?? false,
       getLoginPath: opts.magicLink?.getLoginPath,
+      minResponseMs: opts.magicLink?.minResponseMs ?? DEFAULT_MAGIC_LINK_MIN_RESPONSE_MS,
     },
     magicLinkTokensSlug:
       opts.magicLinkTokensCollectionSlug ?? DEFAULT_MAGIC_LINK_TOKENS_COLLECTION_SLUG,
@@ -728,7 +780,9 @@ export function resolveOptions(opts: PayloadAuthPluginConfig = {}): ResolvedAuth
     },
     onboardingPath: opts.onboarding?.path,
     rateLimit: {
+      clientIpHeaders: opts.rateLimit?.clientIpHeaders ?? DEFAULT_CLIENT_IP_HEADERS,
       enabled: opts.rateLimit?.enabled ?? true,
+      forwardedForIndex: opts.rateLimit?.forwardedForIndex ?? 'last',
       magicLinkRequestPerEmail:
         opts.rateLimit?.magicLinkRequestPerEmail ?? DEFAULT_RATE_LIMITS.magicLinkRequestPerEmail,
       magicLinkRequestPerIp:

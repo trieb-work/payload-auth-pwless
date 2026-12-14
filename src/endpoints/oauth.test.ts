@@ -21,6 +21,19 @@ afterEach(() => {
 
 const mockOptions = resolveOptions({ serverURL: 'http://localhost:3006' })
 
+/** Extract the nonce cookie that binds an OAuth state to the browser. */
+function nonceCookieHeader(response: Response): string {
+  const cookie = response.headers
+    .getSetCookie()
+    .find((entry) => entry.startsWith('payload-auth-oauth-state='))
+
+  if (!cookie) {
+    throw new Error('nonce cookie missing')
+  }
+
+  return cookie.split(';')[0]
+}
+
 function makeReq(
   url: string,
   overrides: { headers?: Record<string, string>; payload?: Record<string, unknown> } = {},
@@ -72,6 +85,7 @@ describe('createOAuthEndpoints', () => {
       const req = makeReq('http://localhost:3006/api/auth/oauth/google?returnUrl=/dashboard')
       const initiateResponse = await handler(req)
       const state = new URL(initiateResponse.headers.get('Location')!).searchParams.get('state')!
+      const nonceCookie = nonceCookieHeader(initiateResponse)
 
       // Feed the signed state back through the callback (short-circuiting before
       // the network calls) to confirm the returnUrl round-trips unchanged and
@@ -82,6 +96,7 @@ describe('createOAuthEndpoints', () => {
 
       const callbackReq = makeReq(
         `http://localhost:3006/api/auth/oauth/google/callback?code=fake-code&state=${encodeURIComponent(state)}`,
+        { headers: { cookie: nonceCookie } },
       )
       const callbackResponse = await callbackHandler(callbackReq)
 
@@ -90,6 +105,47 @@ describe('createOAuthEndpoints', () => {
       expect(callbackResponse.status).toBe(302)
       expect(callbackResponse.headers.get('Location')).toContain('error=oauth_failed')
       expect(callbackResponse.headers.get('Location')).not.toContain('error=invalid_state')
+    })
+
+    it('rejects a callback whose state is not bound to this browser (login CSRF)', async () => {
+      const endpoints = createOAuthEndpoints(mockOptions)
+      const initiateResponse = await endpoints[0].handler(
+        makeReq('http://localhost:3006/api/auth/oauth/google?returnUrl=/dashboard'),
+      )
+      const state = new URL(initiateResponse.headers.get('Location')!).searchParams.get('state')!
+
+      const fetchMock = vi.fn()
+      vi.stubGlobal('fetch', fetchMock)
+
+      // Same state, but a different browser: no nonce cookie. Without this check
+      // an attacker could hand a victim the callback URL of the attacker's own
+      // account and sign the victim into it.
+      const callbackResponse = await endpoints[1].handler(
+        makeReq(
+          `http://localhost:3006/api/auth/oauth/google/callback?code=fake-code&state=${encodeURIComponent(state)}`,
+        ),
+      )
+
+      expect(callbackResponse.status).toBe(302)
+      expect(callbackResponse.headers.get('Location')).toContain('error=invalid_state')
+      expect(fetchMock).not.toHaveBeenCalled()
+    })
+
+    it('rejects a callback with a tampered nonce', async () => {
+      const endpoints = createOAuthEndpoints(mockOptions)
+      const initiateResponse = await endpoints[0].handler(
+        makeReq('http://localhost:3006/api/auth/oauth/google?returnUrl=/dashboard'),
+      )
+      const state = new URL(initiateResponse.headers.get('Location')!).searchParams.get('state')!
+
+      const callbackResponse = await endpoints[1].handler(
+        makeReq(
+          `http://localhost:3006/api/auth/oauth/google/callback?code=fake-code&state=${encodeURIComponent(state)}`,
+          { headers: { cookie: 'payload-auth-oauth-state=00000000000000000000000000000000' } },
+        ),
+      )
+
+      expect(callbackResponse.headers.get('Location')).toContain('error=invalid_state')
     })
 
     it('should coerce an unsafe protocol-relative returnUrl (//evil.com) to the admin route', async () => {

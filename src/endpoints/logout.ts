@@ -5,6 +5,7 @@ import { generateExpiredPayloadCookie } from 'payload/shared'
 
 import type { ResolvedAuthPluginOptions } from '../types'
 
+import { isSessionUserForCollection } from '../utilities/access'
 import { asCollectionSlug } from '../utilities/collectionSlug'
 import { authJson } from '../utilities/cookies'
 import { getClientIdentifier, getClientIp } from '../utilities/getClientIp'
@@ -25,6 +26,11 @@ const LEGACY_REFRESH_COOKIE = 'refresh-token'
  * attributes match the cookie that was set.
  */
 export function createLogoutEndpoints(options: ResolvedAuthPluginOptions): Endpoint[] {
+  const clientIpOptions = {
+    forwardedForIndex: options.rateLimit.forwardedForIndex,
+    headers: options.rateLimit.clientIpHeaders,
+  }
+
   function expiredPayloadCookie(payload: Payload): string {
     const collection = payload.collections[asCollectionSlug(options.usersSlug)]
 
@@ -48,14 +54,15 @@ export function createLogoutEndpoints(options: ResolvedAuthPluginOptions): Endpo
 
         const limit = await consumeRateLimit({
           collection: options.rateLimitSlug,
-          identifier: `logout:${getClientIdentifier(req)}`,
+          enabled: options.rateLimit.enabled,
+          identifier: `logout:${getClientIdentifier(req, clientIpOptions)}`,
           max: 30,
           payload,
           req,
           windowSeconds: 60,
         })
 
-        if (options.rateLimit.enabled && !limit.allowed) {
+        if (!limit.allowed) {
           return authJson(
             { error: 'Too many requests. Please try again later.' },
             { headers: rateLimitHeaders(limit), status: 429 },
@@ -70,7 +77,7 @@ export function createLogoutEndpoints(options: ResolvedAuthPluginOptions): Endpo
           }
 
           payload.logger.info(
-            { clientIp: getClientIp(req), userId: req.user?.id },
+            { clientIp: getClientIp(req, clientIpOptions), userId: req.user?.id },
             'User logged out',
           )
 
@@ -88,21 +95,26 @@ export function createLogoutEndpoints(options: ResolvedAuthPluginOptions): Endpo
     },
     {
       handler: async (req: PayloadRequest) => {
-        const { payload, user } = req
+        const { payload } = req
 
-        if (!user) {
+        if (!isSessionUserForCollection(req.user, options.usersSlug)) {
           return authJson({ error: 'Authentication required' }, { status: 401 })
         }
+
+        const user = req.user as unknown as Record<string, unknown>
 
         try {
           await revokeAllPayloadSessions({
             payload,
             req,
-            userId: user.id,
+            userId: String(user.id),
             usersSlug: options.usersSlug,
           })
 
-          payload.logger.info({ clientIp: getClientIp(req), userId: user.id }, 'All sessions ended')
+          payload.logger.info(
+            { clientIp: getClientIp(req, clientIpOptions), userId: user.id },
+            'All sessions ended',
+          )
 
           return authJson(
             { success: true },

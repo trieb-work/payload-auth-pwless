@@ -1,11 +1,11 @@
 import type { Endpoint, PayloadRequest } from 'payload'
 
-import { createHash, randomBytes } from 'crypto'
+import { createHash, randomBytes, timingSafeEqual } from 'crypto'
 
 import type { MagicLinkAllowUserArgs, ResolvedAuthPluginOptions } from '../types'
 
 import { evaluateAccess } from '../utilities/access'
-import { authJson } from '../utilities/cookies'
+import { authJson, getRequestCookie } from '../utilities/cookies'
 import { getClientIp } from '../utilities/getClientIp'
 import { asLoosePayload } from '../utilities/loosePayload'
 import { issuePayloadSession } from '../utilities/nativeSession'
@@ -15,7 +15,48 @@ import {
   isSafeRedirectPath,
   resolveTrustedOrigin,
 } from '../utilities/requestOrigin'
-import { signOAuthState, verifyOAuthState } from '../utilities/tokens'
+import { generateOAuthNonce, signOAuthState, verifyOAuthState } from '../utilities/tokens'
+
+/** Cookie that binds an OAuth `state` to the browser that started the flow. */
+const OAUTH_STATE_COOKIE = 'payload-auth-oauth-state'
+
+/** OAuth `state` values are valid for 10 minutes. */
+const OAUTH_STATE_TTL_SECONDS = 600
+
+function buildStateCookie(value: string, options: ResolvedAuthPluginOptions): string {
+  const secure = options.cookieSecure ? 'Secure; ' : ''
+  return `${OAUTH_STATE_COOKIE}=${value}; HttpOnly; ${secure}SameSite=Lax; Path=/api/auth/oauth; Max-Age=${OAUTH_STATE_TTL_SECONDS}`
+}
+
+function buildExpiredStateCookie(options: ResolvedAuthPluginOptions): string {
+  const secure = options.cookieSecure ? 'Secure; ' : ''
+  return `${OAUTH_STATE_COOKIE}=; HttpOnly; ${secure}SameSite=Lax; Path=/api/auth/oauth; Max-Age=0`
+}
+
+/**
+ * Constant-time comparison for the OAuth nonce.
+ */
+function noncesMatch(provided: null | string | undefined, expected: null | string): boolean {
+  if (!provided || !expected || provided.length !== expected.length) {
+    return false
+  }
+
+  try {
+    return timingSafeEqual(Buffer.from(provided), Buffer.from(expected))
+  } catch {
+    return false
+  }
+}
+
+function redirectResponse(location: string, cookies: string[] = []): Response {
+  const headers = new Headers({ 'Cache-Control': 'no-store', Location: location })
+
+  for (const cookie of cookies) {
+    headers.append('Set-Cookie', cookie)
+  }
+
+  return new Response(null, { headers, status: 302 })
+}
 
 /**
  * OAuth provider configuration.
@@ -165,7 +206,9 @@ export function createOAuthEndpoints(options: ResolvedAuthPluginOptions): Endpoi
   const contextNames = Object.keys(options.contexts)
 
   function failureRedirect(req: PayloadRequest, error: string): Response {
-    return Response.redirect(`${resolveTrustedOrigin(req, options)}/login?error=${error}`)
+    return redirectResponse(`${resolveTrustedOrigin(req, options)}/login?error=${error}`, [
+      buildExpiredStateCookie(options),
+    ])
   }
 
   return [
@@ -191,12 +234,21 @@ export function createOAuthEndpoints(options: ResolvedAuthPluginOptions): Endpoi
 
         const pkce = config.supportsPKCE ? createPkcePair() : undefined
 
-        const state = await signOAuthState({
-          appContext,
-          codeVerifier: pkce?.verifier,
-          provider,
-          returnUrl,
-        })
+        // The nonce ties the state to this browser: without it, an attacker can
+        // hand a victim the callback URL of the attacker's own account and sign
+        // the victim into it (login CSRF).
+        const nonce = generateOAuthNonce()
+
+        const state = await signOAuthState(
+          {
+            appContext,
+            codeVerifier: pkce?.verifier,
+            nonce,
+            provider,
+            returnUrl,
+          },
+          req.payload.secret,
+        )
 
         const params = new URLSearchParams({
           client_id: config.clientId,
@@ -211,7 +263,11 @@ export function createOAuthEndpoints(options: ResolvedAuthPluginOptions): Endpoi
           params.set('code_challenge_method', 'S256')
         }
 
-        return Response.redirect(`${config.authorizationUrl}?${params.toString()}`)
+        // Built by hand instead of `Response.redirect` because a constructed
+        // redirect has immutable headers and could not carry the nonce cookie.
+        return redirectResponse(`${config.authorizationUrl}?${params.toString()}`, [
+          buildStateCookie(nonce, options),
+        ])
       },
       method: 'get',
       path: '/auth/oauth/:provider',
@@ -249,13 +305,23 @@ export function createOAuthEndpoints(options: ResolvedAuthPluginOptions): Endpoi
         let stateData: {
           appContext?: string
           codeVerifier?: string
+          nonce?: string
           provider: string
           returnUrl: string
         }
         try {
-          const parsed = await verifyOAuthState(state)
+          const parsed = await verifyOAuthState(state, payload.secret)
 
           if (parsed.provider !== provider) {
+            return failureRedirect(req, 'invalid_state')
+          }
+
+          // The state must belong to this browser.
+          if (!noncesMatch(getRequestCookie(req, OAUTH_STATE_COOKIE), parsed.nonce ?? null)) {
+            payload.logger.warn(
+              { provider },
+              'OAuth callback rejected: state is not bound to this browser',
+            )
             return failureRedirect(req, 'invalid_state')
           }
 
@@ -450,6 +516,7 @@ export function createOAuthEndpoints(options: ResolvedAuthPluginOptions): Endpoi
           headers.set('Cache-Control', 'no-store')
           headers.set('Location', `${origin}${redirectUrl}`)
           headers.append('Set-Cookie', session.cookie)
+          headers.append('Set-Cookie', buildExpiredStateCookie(options))
 
           payload.logger.info(
             { clientIp: getClientIp(req), provider, userId: String(user.id) },

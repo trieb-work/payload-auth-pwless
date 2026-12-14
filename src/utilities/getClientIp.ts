@@ -1,24 +1,58 @@
 import type { PayloadRequest } from 'payload'
 
+import { DEFAULT_CLIENT_IP_HEADERS } from '../types'
+
+export interface ClientIpOptions {
+  /**
+   * Which entry of a comma-separated `x-forwarded-for` value to use.
+   * @default 'last'
+   */
+  forwardedForIndex?: 'first' | 'last'
+  /**
+   * Headers consulted, in order of trust. Only headers that your edge or proxy
+   * overwrites are trustworthy. An empty array means "trust none" — the caller
+   * then falls back to a User-Agent bucket instead of a per-request one.
+   */
+  headers?: string[]
+}
+
 /**
  * Extracts the client IP address from the request.
  *
  * Behind a reverse proxy (Vercel, Cloudflare, nginx) the socket address is the
- * proxy's, so the forwarded headers are the only source. Header order matters:
- * the platform-specific ones are only set by the platform, while
- * `x-forwarded-for` can be appended to by a client if the edge does not
- * sanitize it — which is why the first entry is used and validated.
+ * proxy's, so forwarded headers are the only source — but every one of those
+ * headers can also be sent by the client itself. Two consequences drive this
+ * implementation:
+ *
+ * 1. The header list is configurable (`rateLimit.clientIpHeaders`) so a
+ *    self-hosted deployment can opt out of headers nothing overwrites.
+ * 2. For `x-forwarded-for` the entry the closest proxy appended (`'last'`) is
+ *    used by default, not the client-claimed first entry — otherwise rotating
+ *    `x-forwarded-for: <random>` would hand out a fresh rate limit bucket per
+ *    request.
  */
-export function getClientIp(req: PayloadRequest): string | undefined {
-  const candidates = [
-    req.headers?.get?.('x-vercel-forwarded-for'),
-    req.headers?.get?.('cf-connecting-ip'),
-    req.headers?.get?.('x-real-ip'),
-    req.headers?.get?.('x-forwarded-for'),
-  ]
+export function getClientIp(
+  req: PayloadRequest,
+  options: ClientIpOptions = {},
+): string | undefined {
+  const headers = options.headers ?? DEFAULT_CLIENT_IP_HEADERS
+  const forwardedForIndex = options.forwardedForIndex ?? 'last'
 
-  for (const candidate of candidates) {
-    const first = candidate?.split(',')[0]?.trim()
+  for (const header of headers) {
+    const raw = req.headers?.get?.(header)
+
+    if (!raw) {
+      continue
+    }
+
+    const value =
+      header === 'x-forwarded-for' ?
+        forwardedForIndex === 'first' ?
+          raw.split(',')[0]
+        : raw.split(',').at(-1)
+      : raw
+
+    const first = value?.trim()
 
     if (first && isPlausibleIp(first)) {
       return first
@@ -52,12 +86,13 @@ export function isPlausibleIp(value: string): boolean {
 }
 
 /**
- * Stable identifier for rate limiting a client that has no resolvable IP
- * (local development, misconfigured proxy). Falls back to a hash of the
- * User-Agent so the limiter still has *some* bucket instead of being off.
+ * Stable identifier for rate limiting a client. Falls back to a hash of the
+ * User-Agent when no IP can be resolved, so the limiter still has *some* bucket
+ * instead of being off. The User-Agent is attacker-controlled too, which is why
+ * the per-address limit exists next to the per-IP one.
  */
-export function getClientIdentifier(req: PayloadRequest): string {
-  const ip = getClientIp(req)
+export function getClientIdentifier(req: PayloadRequest, options: ClientIpOptions = {}): string {
+  const ip = getClientIp(req, options)
 
   if (ip) {
     return `ip:${ip}`

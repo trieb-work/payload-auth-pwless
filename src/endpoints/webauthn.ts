@@ -11,6 +11,7 @@ import {
 import type { ResolvedAuthPluginOptions } from '../types'
 
 import { CHALLENGE_COOKIE_NAME } from '../types'
+import { isSessionUserForCollection } from '../utilities/access'
 import {
   authJson,
   buildChallengeCookie,
@@ -67,7 +68,7 @@ interface CredentialDoc extends LooseDoc {
  */
 function canManageCredentialsForUser(
   options: ResolvedAuthPluginOptions,
-  reqUser: null | PayloadRequest['user'],
+  reqUser: null | Record<string, unknown> | undefined,
   targetUserId: string,
 ): boolean {
   if (!reqUser) {
@@ -121,6 +122,27 @@ export function createWebAuthnEndpoints(
     return buildExpiredChallengeCookie(options.cookieSecure)
   }
 
+  const clientIpOptions = {
+    forwardedForIndex: options.rateLimit.forwardedForIndex,
+    headers: options.rateLimit.clientIpHeaders,
+  }
+
+  /**
+   * Resolves the authenticated user, but only when the session actually belongs
+   * to this plugin's users collection.
+   *
+   * Payload authenticates every auth collection through the same strategy list,
+   * so `req.user` may be a document from another collection. With
+   * `customIDType: 'number'` two collections can share an id, and trusting
+   * `req.user.id` blindly would attach a credential to the wrong account.
+   * Payload always sets `user.collection`, so this check is strict.
+   */
+  function sessionUser(req: PayloadRequest): null | Record<string, unknown> {
+    return isSessionUserForCollection(req.user, options.usersSlug) ?
+        (req.user as unknown as Record<string, unknown>)
+      : null
+  }
+
   async function countCredentialsForUser(
     payload: PayloadRequest['payload'],
     userId: number | string,
@@ -137,7 +159,8 @@ export function createWebAuthnEndpoints(
     // === Registration Options (authenticated) ===
     {
       handler: async (req: PayloadRequest) => {
-        const { payload, user } = req
+        const { payload } = req
+        const user = sessionUser(req)
 
         if (!user) {
           return authJson({ error: 'Authentication required' }, { status: 401 })
@@ -151,6 +174,7 @@ export function createWebAuthnEndpoints(
 
         const registerLimit = await consumeRateLimit({
           collection: options.rateLimitSlug,
+          enabled: options.rateLimit.enabled,
           identifier: `passkey:register:${userId}`,
           max: options.rateLimit.passkeyRegisterPerUser.max,
           payload,
@@ -158,7 +182,7 @@ export function createWebAuthnEndpoints(
           windowSeconds: options.rateLimit.passkeyRegisterPerUser.windowSeconds,
         })
 
-        if (options.rateLimit.enabled && !registerLimit.allowed) {
+        if (!registerLimit.allowed) {
           return authJson(
             { error: 'Too many requests. Please try again later.' },
             { headers: rateLimitHeaders(registerLimit), status: 429 },
@@ -254,7 +278,8 @@ export function createWebAuthnEndpoints(
     // === Registration Verification (authenticated) ===
     {
       handler: async (req: PayloadRequest) => {
-        const { payload, user } = req
+        const { payload } = req
+        const user = sessionUser(req)
 
         if (!user) {
           return authJson({ error: 'Authentication required' }, { status: 401 })
@@ -395,7 +420,8 @@ export function createWebAuthnEndpoints(
     // === Has Credentials (authenticated) ===
     {
       handler: async (req: PayloadRequest) => {
-        const { payload, user } = req
+        const { payload } = req
+        const user = sessionUser(req)
 
         if (!user) {
           return authJson({ error: 'Authentication required' }, { status: 401 })
@@ -416,7 +442,8 @@ export function createWebAuthnEndpoints(
     // === List Credentials (authenticated) ===
     {
       handler: async (req: PayloadRequest) => {
-        const { payload, user } = req
+        const { payload } = req
+        const user = sessionUser(req)
 
         if (!user) {
           return authJson({ error: 'Authentication required' }, { status: 401 })
@@ -461,7 +488,8 @@ export function createWebAuthnEndpoints(
     // === Rename Credential (authenticated, owner only) ===
     {
       handler: async (req: PayloadRequest) => {
-        const { payload, user } = req
+        const { payload } = req
+        const user = sessionUser(req)
 
         if (!user) {
           return authJson({ error: 'Authentication required' }, { status: 401 })
@@ -522,7 +550,8 @@ export function createWebAuthnEndpoints(
     // === Delete Credential (authenticated, owner only) ===
     {
       handler: async (req: PayloadRequest) => {
-        const { payload, user } = req
+        const { payload } = req
+        const user = sessionUser(req)
 
         if (!user) {
           return authJson({ error: 'Authentication required' }, { status: 401 })
@@ -577,14 +606,15 @@ export function createWebAuthnEndpoints(
 
         const optionsLimit = await consumeRateLimit({
           collection: options.rateLimitSlug,
-          identifier: `passkey:options:${getClientIdentifier(req)}`,
+          enabled: options.rateLimit.enabled,
+          identifier: `passkey:options:${getClientIdentifier(req, clientIpOptions)}`,
           max: options.rateLimit.passkeyOptionsPerIp.max,
           payload,
           req,
           windowSeconds: options.rateLimit.passkeyOptionsPerIp.windowSeconds,
         })
 
-        if (options.rateLimit.enabled && !optionsLimit.allowed) {
+        if (!optionsLimit.allowed) {
           return authJson(
             { error: 'Too many requests. Please try again later.' },
             { headers: rateLimitHeaders(optionsLimit), status: 429 },
@@ -628,14 +658,15 @@ export function createWebAuthnEndpoints(
 
         const verifyLimit = await consumeRateLimit({
           collection: options.rateLimitSlug,
-          identifier: `passkey:verify:${getClientIdentifier(req)}`,
+          enabled: options.rateLimit.enabled,
+          identifier: `passkey:verify:${getClientIdentifier(req, clientIpOptions)}`,
           max: options.rateLimit.passkeyAuthenticatePerIp.max,
           payload,
           req,
           windowSeconds: options.rateLimit.passkeyAuthenticatePerIp.windowSeconds,
         })
 
-        if (options.rateLimit.enabled && !verifyLimit.allowed) {
+        if (!verifyLimit.allowed) {
           return authJson(
             { error: 'Too many requests. Please try again later.' },
             { headers: rateLimitHeaders(verifyLimit), status: 429 },
@@ -781,7 +812,7 @@ export function createWebAuthnEndpoints(
             (!owner.firstName || !owner.lastName || !owner.onboardingComplete)
 
           payload.logger.info(
-            { clientIp: getClientIp(req), userId: ownerId },
+            { clientIp: getClientIp(req, clientIpOptions), userId: ownerId },
             'Passkey login successful',
           )
 

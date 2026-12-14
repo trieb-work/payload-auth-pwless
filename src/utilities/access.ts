@@ -101,3 +101,26 @@ export function evaluateAccess(args: {
 
   return { allowed: true, reason: 'allowed' }
 }
+
+/**
+ * True when the authenticated request belongs to the plugin's users
+ * collection.
+ *
+ * Payload authenticates *all* auth collections through one strategy list, so
+ * `req.user` can be a document from another collection. With default ObjectIds
+ * an id can never collide, but an app using `customIDType: 'number'` can have a
+ * `customers` document with the same numeric id as a users document — trusting
+ * `req.user.id` without checking the collection would then attach a credential
+ * to the wrong account. Payload always sets `user.collection` on an
+ * authenticated user, so the check is strict.
+ */
+export function isSessionUserForCollection(
+  reqUser: unknown,
+  usersSlug: string,
+): reqUser is Record<string, unknown> {
+  if (!reqUser || typeof reqUser !== 'object') {
+    return false
+  }
+
+  return (reqUser as { collection?: unknown }).collection === usersSlug
+}

@@ -73,7 +73,7 @@ describe('POST /api/auth/logout-all', () => {
     const req = makeRequest({
       body: {},
       payload,
-      reqUser: { id: 'user-1', email: 'staff@example.com' },
+      reqUser: { id: 'user-1', collection: 'users', email: 'staff@example.com' },
     })
 
     const response = await endpoints().logoutAll(req)

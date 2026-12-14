@@ -204,4 +204,12 @@ describe('authPlugin config transformation', () => {
 
     expect(hooks?.afterLogin?.length).toBeGreaterThanOrEqual(1)
   })
+
+  it('guards every login with the access allowlist', () => {
+    // Payload's own password login and password-reset flow are gated by the
+    // same hook, so an excluded account cannot obtain a session through them.
+    const hooks = usersCollection(apply()).hooks
+
+    expect(hooks?.beforeLogin?.length).toBeGreaterThanOrEqual(1)
+  })
 })

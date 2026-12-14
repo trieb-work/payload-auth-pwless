@@ -67,6 +67,33 @@ migration table in the README.
   labels.
 - **Sign out everywhere** (`/api/auth/logout-all`).
 
+## Hardening found in an independent review of this PR
+
+- Payload's own email+password login and password-reset flow bypassed the new
+  role/domain allowlist (a `viewer` could reset a password and get a session). A
+  `beforeLogin` hook now applies `evaluateAccess` to every login, including
+  those paths and the plugin's own flows.
+- OAuth `state` is now bound to the browser through a short-lived HttpOnly nonce
+  cookie, closing a login-CSRF hole where an attacker's callback URL could sign
+  a victim into the attacker's account.
+- Every authenticated handler verifies that `req.user.collection` is the
+  plugin's users collection, so two auth collections with numeric ids can no
+  longer be confused.
+- The magic link request endpoint applies a response-time floor
+  (`magicLink.minResponseMs`), because the awaited email send made the generic
+  response a timing oracle for account existence.
+- Client IP resolution is configurable (`rateLimit.clientIpHeaders`,
+  `rateLimit.forwardedForIndex`) and defaults to the right-most
+  `x-forwarded-for` entry instead of the client-claimed first one, so per-IP
+  limits can no longer be bypassed by rotating a forwarded header.
+- Magic link and OAuth `state` tokens are signed with a key derived from
+  `payload.secret` rather than the raw environment variable.
+- The limiter no longer writes counters when it is disabled, and degrades to a
+  per-instance in-memory window instead of failing open when the counter store
+  is unavailable.
+- Log lines reference email addresses by a truncated hash; the login components
+  strip the single-use `?token=` from the address bar.
+
 ## Tests
 
 181 unit and integration tests, including: foreign-credential attach rejected,

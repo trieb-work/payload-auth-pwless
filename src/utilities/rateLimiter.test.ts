@@ -128,6 +128,60 @@ describe('consumeRateLimit (atomic MongoDB path)', () => {
   })
 })
 
+describe('consumeRateLimit (disabled)', () => {
+  it('does not write a counter when the limiter is switched off', async () => {
+    const payload = makePayload()
+
+    for (let i = 0; i < 5; i += 1) {
+      const result = await consumeRateLimit({
+        collection: COLLECTION,
+        enabled: false,
+        identifier: 'disabled:subject',
+        max: 1,
+        payload: payload as never,
+        windowSeconds: 900,
+      })
+
+      expect(result.allowed).toBe(true)
+    }
+
+    // No database write for a limit that is not enforced.
+    expect(payload.db as unknown).toBeDefined()
+    const counters = await payload.find({ collection: COLLECTION })
+    expect(counters.docs).toHaveLength(0)
+  })
+})
+
+describe('consumeRateLimit (storage failure)', () => {
+  it('degrades to a per-instance window instead of allowing everything', async () => {
+    const broken = {
+      db: {
+        name: 'mongoose',
+        connection: {
+          db: {
+            collection: () => ({
+              findOneAndUpdate: () => Promise.reject(new Error('db down')),
+            }),
+          },
+        },
+      },
+      logger: { error: () => {}, info: () => {}, warn: () => {} },
+    }
+
+    const args = {
+      collection: COLLECTION,
+      identifier: `fallback:${Date.now()}-${Math.random()}`,
+      max: 1,
+      payload: broken as never,
+      windowSeconds: 900,
+    }
+
+    expect((await consumeRateLimit(args)).allowed).toBe(true)
+    // The in-memory backstop still limits, even though the store is down.
+    expect((await consumeRateLimit(args)).allowed).toBe(false)
+  })
+})
+
 describe('consumeRateLimit (adapter-independent fallback)', () => {
   it('enforces the limit without the mongoose adapter', async () => {
     const payload = makePayload('mock')

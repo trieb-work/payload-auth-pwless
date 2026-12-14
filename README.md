@@ -116,28 +116,31 @@ Then, for a staff account:
 
 ## Options
 
-| Option                          | Default                  | Description                                                                                                                                                                              |
-| ------------------------------- | ------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `serverURL`                     | `NEXT_PUBLIC_SERVER_URL` | Application URL. Used for links, OAuth callbacks and as the fallback WebAuthn origin.                                                                                                    |
-| `allowedOrigins`                | `[serverURL]`            | Additional origins allowed for WebAuthn ceremonies and link building. A request host that is not listed falls back to `serverURL` — a forged `Host` header cannot redirect a login link. |
-| `rpID`                          | hostname of `serverURL`  | WebAuthn relying-party ID. Set it to the registrable domain (`example.com`) so passkeys also work on `www.` and `admin.` subdomains. **Never change it after credentials exist.**        |
-| `rpName`                        | `'Payload'`              | Name shown by the authenticator. Doubles as the default email product name.                                                                                                              |
-| `usersCollectionSlug`           | `'users'`                | Users collection to extend.                                                                                                                                                              |
-| `webauthnCollectionSlug`        | `'webauthn-credentials'` | Credentials collection.                                                                                                                                                                  |
-| `challengesCollectionSlug`      | `'webauthn-challenges'`  | Challenge collection (TTL).                                                                                                                                                              |
-| `magicLinkTokensCollectionSlug` | `'magic-link-tokens'`    | Hashed magic link token collection (TTL).                                                                                                                                                |
-| `rateLimitCollectionSlug`       | `'auth-rate-limits'`     | Rate limit counter collection (TTL).                                                                                                                                                     |
-| `enableMagicLink`               | `true`                   | Register the magic link endpoints and the admin login form.                                                                                                                              |
-| `enableWebAuthn`                | `true`                   | Register the passkey endpoints and UI.                                                                                                                                                   |
-| `enableOAuth`                   | **`false`**              | Register the OAuth endpoints.                                                                                                                                                            |
-| `enableOnboarding`              | `true`                   | Register `first/lastName` + `onboardingComplete` fields and `/api/auth/onboarding`.                                                                                                      |
-| `enableAgentLogin`              | `false`                  | **Dev/CI only.** Registers `/api/auth/agent-login` (localhost + shared secret). Never enable in production.                                                                              |
-| `adminUI`                       | `{ enabled: true }`      | `enabled`, `context`, `redirectPath`, `oauthProviders`, `passkeyManagementField`.                                                                                                        |
-| `cookies.secure`                | derived from `serverURL` | Force the `Secure` attribute on the auth cookie. Derived from the URL scheme, **not** from `NODE_ENV` — `next start` forces `NODE_ENV=production` even on plain-http localhost.          |
-| `tokens.accessTokenLifetime`    | `7200` (2 h)             | Payload's `auth.tokenExpiration`: the JWT lifetime and the session entry lifetime. Raise it (e.g. `90 * 24 * 60 * 60`) together with `admin.autoRefresh: true` for long-lived sessions.  |
-| `tokens.magicLinkValidity`      | `900` (15 min)           | Magic link validity.                                                                                                                                                                     |
-| `contexts`                      | `{}`                     | Optional application contexts (`loginPath`, per-context `email` overrides).                                                                                                              |
-| `defaultContext`                | first context            | Context assigned to auto-created users.                                                                                                                                                  |
+| Option                          | Default                  | Description                                                                                                                                                                                                                                                |
+| ------------------------------- | ------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `serverURL`                     | `NEXT_PUBLIC_SERVER_URL` | Application URL. Used for links, OAuth callbacks and as the fallback WebAuthn origin.                                                                                                                                                                      |
+| `allowedOrigins`                | `[serverURL]`            | Additional origins allowed for WebAuthn ceremonies and link building. A request host that is not listed falls back to `serverURL` — a forged `Host` header cannot redirect a login link.                                                                   |
+| `rpID`                          | hostname of `serverURL`  | WebAuthn relying-party ID. Set it to the registrable domain (`example.com`) so passkeys also work on `www.` and `admin.` subdomains. **Never change it after credentials exist.**                                                                          |
+| `rpName`                        | `'Payload'`              | Name shown by the authenticator. Doubles as the default email product name.                                                                                                                                                                                |
+| `usersCollectionSlug`           | `'users'`                | Users collection to extend.                                                                                                                                                                                                                                |
+| `webauthnCollectionSlug`        | `'webauthn-credentials'` | Credentials collection.                                                                                                                                                                                                                                    |
+| `challengesCollectionSlug`      | `'webauthn-challenges'`  | Challenge collection (TTL).                                                                                                                                                                                                                                |
+| `magicLinkTokensCollectionSlug` | `'magic-link-tokens'`    | Hashed magic link token collection (TTL).                                                                                                                                                                                                                  |
+| `rateLimitCollectionSlug`       | `'auth-rate-limits'`     | Rate limit counter collection (TTL).                                                                                                                                                                                                                       |
+| `enableMagicLink`               | `true`                   | Register the magic link endpoints and the admin login form.                                                                                                                                                                                                |
+| `enableWebAuthn`                | `true`                   | Register the passkey endpoints and UI.                                                                                                                                                                                                                     |
+| `enableOAuth`                   | **`false`**              | Register the OAuth endpoints.                                                                                                                                                                                                                              |
+| `enableOnboarding`              | `true`                   | Register `first/lastName` + `onboardingComplete` fields and `/api/auth/onboarding`.                                                                                                                                                                        |
+| `enableAgentLogin`              | `false`                  | **Dev/CI only.** Registers `/api/auth/agent-login` (localhost + shared secret). Never enable in production.                                                                                                                                                |
+| `adminUI`                       | `{ enabled: true }`      | `enabled`, `context`, `redirectPath`, `oauthProviders`, `passkeyManagementField`.                                                                                                                                                                          |
+| `cookies.secure`                | derived from `serverURL` | Force the `Secure` attribute on the auth cookie. Derived from the URL scheme, **not** from `NODE_ENV` — `next start` forces `NODE_ENV=production` even on plain-http localhost.                                                                            |
+| `tokens.accessTokenLifetime`    | `7200` (2 h)             | Payload's `auth.tokenExpiration`: the JWT lifetime and the session entry lifetime. Raise it (e.g. `90 * 24 * 60 * 60`) together with `admin.autoRefresh: true` for long-lived sessions.                                                                    |
+| `tokens.magicLinkValidity`      | `900` (15 min)           | Magic link validity.                                                                                                                                                                                                                                       |
+| `magicLink.minResponseMs`       | `400`                    | Response floor for the magic link request endpoint. The allowed path additionally sends an email and is measurably slower than the rejected one; the floor hides that difference for mail providers that answer faster than the floor. Set `0` to disable. |
+| `rateLimit.clientIpHeaders`     | see below                | Headers the client IP is read from, in order of trust. Set to `[]` when nothing in front of your app overwrites them.                                                                                                                                      |
+| `rateLimit.forwardedForIndex`   | `'last'`                 | Which entry of a comma-separated `x-forwarded-for` is used: the one the closest proxy appended (`'last'`, safe) or the client-claimed first one (`'first'`).                                                                                               |
+| `contexts`                      | `{}`                     | Optional application contexts (`loginPath`, per-context `email` overrides).                                                                                                                                                                                |
+| `defaultContext`                | first context            | Context assigned to auto-created users.                                                                                                                                                                                                                    |
 
 ### Access control
 
@@ -328,6 +331,44 @@ attacker domain.
 - Prefer 2FA on the mail account: the mailbox is the recovery path.
 
 ---
+
+### Hardening details worth knowing
+
+- **The allowlist gates every login, including passwords.** Payload's own
+  email+password login and its password-reset flow stay available on the users
+  collection — they are the reason sessions can be native at all. A
+  `beforeLogin` hook applies `access.allowedRoles` / `access.allowedDomains` to
+  those paths too, so an account excluded from magic link and passkey login
+  cannot obtain a session by resetting its password. Rejections use Payload's
+  own `AuthenticationError`, so they look exactly like a wrong password.
+- **One session belongs to one collection.** Payload authenticates every auth
+  collection through the same strategy list, so `req.user` may be a document
+  from another collection. Every authenticated handler checks
+  `req.user.collection` before using `req.user.id`: with
+  `customIDType: 'number'` two collections can share an id, and without the
+  check a credential could be attached to the wrong account.
+- **OAuth is bound to the browser.** The signed `state` (which carries the PKCE
+  verifier) is paired with a short-lived HttpOnly nonce cookie, so a callback
+  URL cannot be handed to a victim to sign them into somebody else's account.
+- **Only trust forwarded headers your edge overwrites.** The default uses the
+  right-most `x-forwarded-for` entry (the one the closest proxy appended), not
+  the client-claimed first one. If nothing in front of your app overwrites those
+  headers, set `clientIpHeaders: []` — every client then shares one bucket,
+  which is safer than an unlimited per-request budget. The per-address limit
+  holds either way. If the counter store fails, the limiter degrades to a
+  per-instance in-memory window instead of allowing everything.
+- **Timing is padded, not eliminated.** `magicLink.minResponseMs` (default 400
+  ms) answers both the sent and the rejected paths no earlier than the floor.
+  That removes the difference while your mail provider is faster than the floor;
+  a slow provider still leaks timing. Send mail through a queue if address
+  enumeration is part of your threat model.
+- **Atomicity is verified on MongoDB.** Single-use consumption relies on
+  `payload.db.updateOne({ where })` matching atomically, which is implemented
+  and tested on `@payloadcms/db-mongodb`. Re-verify before using another
+  database adapter.
+- **Log hygiene.** Log lines refer to addresses by a truncated hash, not the raw
+  value. `lastLoginIp` intentionally records the resolved client IP, so treat it
+  as a hint rather than as proof.
 
 ## Migration from 0.2.0
 

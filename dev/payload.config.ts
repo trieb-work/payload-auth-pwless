@@ -110,10 +110,10 @@ const buildConfigWithMemoryDB = async () => {
         // Exercise application contexts: two frontends with different login
         // paths and email branding.
         agentLogin: {
-          // Dev/test-only fixed secret — the endpoint is also gated to
-          // localhost hostnames, so this never carries risk outside the
-          // zero-config dev/e2e sandbox.
-          secret: 'dev-agent-login-secret',
+          // Dev/test-only secret — the endpoint is also gated to localhost
+          // hostnames, so this never carries risk outside the zero-config
+          // dev/e2e sandbox. Override it with AGENT_AUTO_LOGIN_SECRET.
+          secret: process.env.AGENT_AUTO_LOGIN_SECRET || 'dev-agent-login-secret',
         },
         contexts: {
           app: {
