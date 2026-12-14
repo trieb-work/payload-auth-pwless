@@ -39,13 +39,21 @@ pnpm add @trieb.work/payload-auth-pwless
 - **Database-backed rate limiting** (TTL collection, atomic counters) for magic
   link requests (per address **and** per IP), magic link verification, passkey
   challenges and passkey logins. Shared across every serverless instance.
+  **MongoDB-only:** the TTL cleanup and the atomic counting rely on MongoDB. On
+  Postgres, SQLite or any other adapter, run
+  [`cleanupExpiredAuthRecords`](#non-mongodb-databases) from a job/cron — see
+  _Non-MongoDB databases_.
 - **Payload-native sessions** — same secret, `tokenExpiration`, `sessions`
   array, `payload-token` cookie attributes, `/api/users/refresh-token`, logout
   and "sign out everywhere".
 - **Branded transactional emails** — responsive HTML with inline CSS, plain-text
   alternative, German + English, logo/primary colour/product name/footer
   configurable, sent through `payload.sendEmail` (works with any email adapter).
-- **German and English admin UI** through Payload's own i18n mechanism,
+  Reword any text or add another language with `email.messages` /
+  `email.translate` (see _Emails_).
+- **German and English admin UI** through Payload's own i18n mechanism. The
+  plugin only joins the languages your app already configured (it never adds
+  `de`/`en` to an app that did not ask for them), and every string stays
   overridable per app.
 - **Optional OAuth** (Google, Facebook) with PKCE, a browser-bound `state`
   cookie and no automatic account creation.
@@ -105,6 +113,9 @@ Environment:
 
 ### Example: Vercel deployment
 
+Vercel is one example of a deployment topology, not a requirement — the plugin
+itself is host-agnostic. Everything Vercel-specific below is labelled.
+
 ```ts
 // payload.config.ts
 authPlugin({
@@ -120,8 +131,9 @@ authPlugin({
     allowedRoles: ['admin', 'editor'],
     roleFields: ['roles'],
   },
-  // Vercel overwrites this header, so it cannot be rotated by a client.
-  // (Auto-detected on Vercel — shown here for explicitness.)
+  // Example: Vercel — Vercel overwrites this header, so it cannot be rotated by
+  // a client. It is auto-detected when `VERCEL` is set; shown here for
+  // explicitness. On any other host, name the header *your* edge overwrites.
   rateLimit: { clientIpHeaders: ['x-vercel-forwarded-for'] },
   enableOAuth: false,
   enableAgentLogin: false,
@@ -145,41 +157,152 @@ Then, for a staff account:
 
 ## Options
 
-| Option                                      | Default                  | Description                                                                                                                                                                                                                                                                                                                                                                                        |
-| ------------------------------------------- | ------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `serverURL`                                 | `NEXT_PUBLIC_SERVER_URL` | Application URL. Used for links, OAuth callbacks and as the fallback WebAuthn origin.                                                                                                                                                                                                                                                                                                              |
-| `allowedOrigins`                            | `[serverURL]`            | Additional origins allowed for WebAuthn ceremonies and link building. A request host that is not listed falls back to `serverURL` — a forged `Host` header cannot redirect a login link.                                                                                                                                                                                                           |
-| `rpID`                                      | hostname of `serverURL`  | WebAuthn relying-party ID. **A configured `rpID` wins over the request host**: ceremonies are only served for an origin whose host is the rpID or a subdomain of it (so `rpID: 'example.com'` accepts `example.com` _and_ `www.example.com`). Without it the rpID is derived from the allowlisted request origin (logged as a warning in production). **Never change it after credentials exist.** |
-| `magicLink.minResponseMs`                   | `1200`                   | Response floor for the magic link request endpoint. The allowed path additionally sends an email and is measurably slower than the rejected one. Default is above the 300–1500 ms a transactional provider needs; set `0` to disable.                                                                                                                                                              |
-| `rpName`                                    | `'Payload'`              | Name shown by the authenticator. Doubles as the default email product name.                                                                                                                                                                                                                                                                                                                        |
-| `usersCollectionSlug`                       | `'users'`                | Users collection to extend.                                                                                                                                                                                                                                                                                                                                                                        |
-| `webauthnCollectionSlug`                    | `'webauthn-credentials'` | Credentials collection.                                                                                                                                                                                                                                                                                                                                                                            |
-| `challengesCollectionSlug`                  | `'webauthn-challenges'`  | Challenge collection (TTL).                                                                                                                                                                                                                                                                                                                                                                        |
-| `magicLinkTokensCollectionSlug`             | `'magic-link-tokens'`    | Hashed magic link token collection (TTL).                                                                                                                                                                                                                                                                                                                                                          |
-| `rateLimitCollectionSlug`                   | `'auth-rate-limits'`     | Rate limit counter collection (TTL).                                                                                                                                                                                                                                                                                                                                                               |
-| `enableMagicLink`                           | `true`                   | Register the magic link endpoints and the admin login form.                                                                                                                                                                                                                                                                                                                                        |
-| `enableWebAuthn`                            | `true`                   | Register the passkey endpoints and UI.                                                                                                                                                                                                                                                                                                                                                             |
-| `enableOAuth`                               | **`false`**              | Register the OAuth endpoints.                                                                                                                                                                                                                                                                                                                                                                      |
-| `enableOnboarding`                          | `true`                   | Register `first/lastName` + `onboardingComplete` fields and `/api/auth/onboarding`.                                                                                                                                                                                                                                                                                                                |
-| `enableAgentLogin`                          | `false`                  | **Dev/CI only.** Registers `/api/auth/agent-login` (localhost + shared secret). Never enable in production.                                                                                                                                                                                                                                                                                        |
-| `adminUI`                                   | `{ enabled: true }`      | `enabled`, `context`, `redirectPath`, `oauthProviders`, `passkeyManagementField`.                                                                                                                                                                                                                                                                                                                  |
-| `cookies.secure`                            | derived from `serverURL` | Force the `Secure` attribute on the auth cookie. Derived from the URL scheme, **not** from `NODE_ENV` — `next start` forces `NODE_ENV=production` even on plain-http localhost.                                                                                                                                                                                                                    |
-| `tokens.accessTokenLifetime`                | `7200` (2 h)             | Payload's `auth.tokenExpiration`: the JWT lifetime and the session entry lifetime. Raise it (e.g. `90 * 24 * 60 * 60`) together with `admin.autoRefresh: true` for long-lived sessions.                                                                                                                                                                                                            |
-| `tokens.magicLinkValidity`                  | `900` (15 min)           | Magic link validity.                                                                                                                                                                                                                                                                                                                                                                               |
-| `rateLimit.clientIpHeaders`                 | Vercel-aware, see below  | Headers the client IP is read from, in order of trust. Defaults to `['x-vercel-forwarded-for']` on Vercel and `['x-forwarded-for']` (right-most entry) elsewhere. Set to `[]` when nothing in front of your app overwrites them.                                                                                                                                                                   |
-| `access.isAllowed`                          | –                        | Async rule (`({ user, req, method }) => boolean`) enforced on **every** session-issuing path. See _Access control_.                                                                                                                                                                                                                                                                                |
-| `access.allowedRoles`                       | `[]`                     | Roles that may log in (`roleFields`). Empty = no role restriction.                                                                                                                                                                                                                                                                                                                                 |
-| `access.roleFields`                         | `['role']`               | Field(s) holding the role(s). Supports selects, `hasMany` selects, relationship ids and populated relationship documents.                                                                                                                                                                                                                                                                          |
-| `access.resolveRoles`                       | built-in                 | Custom role resolver `({ user, payload, req, method, email }) => string[]` for relationships that are not populated.                                                                                                                                                                                                                                                                               |
-| `access.allowedDomains`                     | `[]`                     | Email domains allowed to log in. Empty = every domain.                                                                                                                                                                                                                                                                                                                                             |
-| `access.allowAllExistingUsers`              | **`false`**              | Explicit opt-in for "every existing user of the users collection may log in". Without it, and without any other rule, **every login is denied**.                                                                                                                                                                                                                                                   |
-| `access.revokeSessionsOnAccessChange`       | `true`                   | Clear a user's `sessions` when their roles, email or application context change.                                                                                                                                                                                                                                                                                                                   |
-| `accountLockout.blockPasswordlessLogins`    | **`false`**              | Let Payload's password-failure lock (`maxLoginAttempts`/`lockTime`) block passkey/magic link/OAuth logins too. Off: an attacker cannot lock an account out of every login path.                                                                                                                                                                                                                    |
-| `webauthn.registrationMaxSessionAgeSeconds` | `600`                    | A passkey is permanent, so adding one requires a session younger than this (step-up). `0` disables the check; the API answers `401 { code: 'reauth_required' }`.                                                                                                                                                                                                                                   |
-| `agentLogin.userData`                       | –                        | Extra field values for the auto-created agent user (e.g. the role your access rule requires).                                                                                                                                                                                                                                                                                                      |
-| `rateLimit.forwardedForIndex`               | `'last'`                 | Which entry of a comma-separated `x-forwarded-for` is used: the one the closest proxy appended (`'last'`, safe) or the client-claimed first one (`'first'`).                                                                                                                                                                                                                                       |
-| `contexts`                                  | `{}`                     | Optional application contexts (`loginPath`, per-context `email` overrides).                                                                                                                                                                                                                                                                                                                        |
-| `defaultContext`                            | first context            | Context assigned to auto-created users.                                                                                                                                                                                                                                                                                                                                                            |
+The complete option reference. Defaults are the ones the plugin applies when you
+omit the option.
+
+### Option reference
+
+#### Core
+
+| Option                          | Default                  | Description                                                                                                                                                                                                                                                                                                                                                                                 |
+| ------------------------------- | ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `serverURL`                     | `NEXT_PUBLIC_SERVER_URL` | Application URL. Used for links, OAuth callbacks and as the fallback WebAuthn origin. **Required in production**: without it (option or env var) the plugin throws at startup instead of falling back to `http://localhost:3000`.                                                                                                                                                           |
+| `usersCollectionSlug`           | `'users'`                | The existing users collection the plugin extends.                                                                                                                                                                                                                                                                                                                                           |
+| `webauthnCollectionSlug`        | `'webauthn-credentials'` | Passkey credentials collection the plugin creates (internal, hidden, API access denied).                                                                                                                                                                                                                                                                                                    |
+| `challengesCollectionSlug`      | `'webauthn-challenges'`  | Short-lived WebAuthn challenge collection (internal, hidden). Gets a MongoDB TTL index on `expiresAt`; other adapters need [`cleanupExpiredAuthRecords`](#non-mongodb-databases).                                                                                                                                                                                                           |
+| `magicLinkTokensCollectionSlug` | `'magic-link-tokens'`    | Hashed, single-use magic link token collection (internal, hidden). MongoDB TTL index on `expiresAt`; other adapters need `cleanupExpiredAuthRecords`.                                                                                                                                                                                                                                       |
+| `rateLimitCollectionSlug`       | `'auth-rate-limits'`     | Rate limit counter collection (internal, hidden). MongoDB TTL index on `expiresAt`; other adapters need `cleanupExpiredAuthRecords`.                                                                                                                                                                                                                                                        |
+| `allowedOrigins`                | `[serverURL]`            | Origins allowed for WebAuthn ceremonies and for link building. A request host that is not listed falls back to `serverURL` — a forged `Host` header cannot redirect a login link. Every entry must live under `rpID` (checked on `onInit`).                                                                                                                                                 |
+| `rpID`                          | hostname of `serverURL`  | WebAuthn relying-party ID. **A configured `rpID` wins over the request host**: ceremonies are only served for an origin whose host is the rpID or a subdomain of it (so `rpID: 'example.com'` accepts `example.com` _and_ `www.example.com`). Without it the rpID is derived from the allowlisted request origin (warned about in production). **Never change it after credentials exist.** |
+| `rpName`                        | `'Payload'`              | Name shown by the authenticator during registration. Doubles as the default email product name.                                                                                                                                                                                                                                                                                             |
+| `cookies.secure`                | derived from `serverURL` | Force the `Secure` attribute on the auth cookie. Derived from the URL scheme, **not** from `NODE_ENV` — `next start` forces `NODE_ENV=production` even on plain-http localhost.                                                                                                                                                                                                             |
+| `tokens.accessTokenLifetime`    | `7200` (2 h)             | Payload's `auth.tokenExpiration`: the JWT lifetime and the session entry lifetime. Raise it (e.g. `90 * 24 * 60 * 60`) together with `admin.autoRefresh: true` for long-lived sessions.                                                                                                                                                                                                     |
+| `tokens.magicLinkValidity`      | `900` (15 min)           | Magic link validity, and the window `magicLink.minResponseMs` pads.                                                                                                                                                                                                                                                                                                                         |
+| `enableMagicLink`               | `true`                   | Register the magic link endpoints and the admin login form.                                                                                                                                                                                                                                                                                                                                 |
+| `enableWebAuthn`                | `true`                   | Register the passkey endpoints and passkey UI.                                                                                                                                                                                                                                                                                                                                              |
+| `enableOAuth`                   | **`false`**              | Register the OAuth endpoints.                                                                                                                                                                                                                                                                                                                                                               |
+| `enableOnboarding`              | `true`                   | Register `firstName`/`lastName`/`onboardingComplete` fields and `/api/auth/onboarding`.                                                                                                                                                                                                                                                                                                     |
+| `enableAgentLogin`              | `false`                  | **Dev/CI only.** Registers `/api/auth/agent-login` (localhost hostnames + shared secret). Never enable in production.                                                                                                                                                                                                                                                                       |
+| `contexts`                      | `{}`                     | Optional application contexts: `contexts.<name>.loginPath` and `contexts.<name>.email` (all email options, incl. `messages`/`translate`).                                                                                                                                                                                                                                                   |
+| `defaultContext`                | first context key        | Context assigned to auto-created users and to the admin login components when `adminUI.context` is unset.                                                                                                                                                                                                                                                                                   |
+
+#### Access control
+
+Every rule below is enforced on **every** session-issuing path — magic link
+request _and_ verify, passkey login, passkey registration, OAuth, Payload's own
+email+password login, password reset and token refresh. See _Access control_.
+
+| Option                                   | Default          | Description                                                                                                                                                                                        |
+| ---------------------------------------- | ---------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `access.isAllowed`                       | –                | Async rule (`({ user, req, method, payload, email, context }) => boolean`) that can be the only configured rule. A thrown rejection counts as a denial and is logged.                              |
+| `access.allowedRoles`                    | `[]`             | Roles that may log in, read through `roleFields`. Empty = no role restriction.                                                                                                                     |
+| `access.roleFields`                      | `['role']`       | Field(s) on the users collection holding the role(s): plain strings, `hasMany` selects, relationship ids and populated relationship documents.                                                     |
+| `access.roleDocumentKeys`                | `['slug', 'id']` | Keys read from a **populated** relationship document to derive the role name. The document id is always matchable on top of these keys, so `allowedRoles` may list a role name, an id, or both.    |
+| `access.resolveRoles`                    | built-in         | Fully custom resolver `({ user, payload, req, method, email }) => string[]` for relationships that are not populated (e.g. loaded with `depth: 0`). A resolver that throws yields no roles (deny). |
+| `access.allowedDomains`                  | `[]`             | Email domains allowed to log in. Empty = every domain.                                                                                                                                             |
+| `access.allowAllExistingUsers`           | **`false`**      | Explicit opt-in for "every existing user of the users collection may log in". Without it, and without any other rule, **every login is denied**.                                                   |
+| `access.revokeSessionsOnAccessChange`    | `true`           | Clear a user's `sessions` when their roles, email or application context change, so a revoked role also revokes the sessions it granted.                                                           |
+| `access.roleField`                       | –                | _Deprecated_, use `roleFields`. Treated as `roleFields: [roleField]`.                                                                                                                              |
+| `accountLockout.blockPasswordlessLogins` | **`false`**      | Let Payload's password-failure lock (`maxLoginAttempts`/`lockTime`) block passkey/magic link/OAuth logins too. Off: an attacker cannot lock an account out of every login path.                    |
+
+#### Magic link
+
+| Option                      | Default     | Description                                                                                                                                               |
+| --------------------------- | ----------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `magicLink.autoCreateUsers` | **`false`** | Create an account when no user exists for the address (passwordless self-registration). See the warning below — this is the single most dangerous option. |
+| `magicLink.allowUser`       | –           | Extra guard `({ user, email, context, payload, req }) => boolean` that has to pass in addition to the access rules.                                       |
+| `magicLink.getLoginPath`    | `'/login'`  | Resolves the login path the magic link points at; takes precedence over `contexts.<name>.loginPath`. Useful for host-based routing.                       |
+| `magicLink.minResponseMs`   | `1200`      | Response floor for the request endpoint, so the sent and the rejected path take (nearly) the same time. Set `0` to disable.                               |
+
+#### Passkeys (WebAuthn)
+
+| Option                                      | Default      | Description                                                                                                                                                                   |
+| ------------------------------------------- | ------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `webauthn.canManageUser`                    | –            | `(reqUser, targetUserId) => boolean` for support tooling that manages someone else's passkeys. Users always manage their own; everything else is denied.                      |
+| `webauthn.maxPerUser`                       | `20`         | Upper bound of passkeys per user.                                                                                                                                             |
+| `webauthn.promptAfterLogin`                 | `true`       | Offer to store a passkey for this device right after a successful login.                                                                                                      |
+| `webauthn.promptReminderDays`               | `30`         | How long a dismissal of that prompt is honoured per device.                                                                                                                   |
+| `webauthn.registrationMaxSessionAgeSeconds` | `600`        | A passkey outlives the session, so registering one requires a session younger than this (step-up). `0` disables the check; the API answers `401 { code: 'reauth_required' }`. |
+| `webauthn.userVerification`                 | `'required'` | `'required'` forces a biometric/PIN check for every ceremony; `'preferred'` accepts a device without one.                                                                     |
+
+#### Rate limiting
+
+| Option                               | Default                            | Description                                                                                                                                                                                                                                |
+| ------------------------------------ | ---------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `rateLimit.enabled`                  | `true`                             | Turn rate limiting off (not recommended in production).                                                                                                                                                                                    |
+| `rateLimit.clientIpHeaders`          | Vercel-aware, see below            | Headers the client IP is read from, in order of trust. Defaults to `['x-vercel-forwarded-for']` when `VERCEL` is set (Vercel overwrites it) and to `['x-forwarded-for']` (right-most entry) elsewhere. Set `[]` to trust no header at all. |
+| `rateLimit.forwardedForIndex`        | `'last'`                           | Which entry of a comma-separated `x-forwarded-for` is used: the one the closest proxy appended (`'last'`, safe) or the client-claimed first one (`'first'`).                                                                               |
+| `rateLimit.magicLinkRequestPerEmail` | `{ max: 3, windowSeconds: 900 }`   | Magic link requests per email address. Counted only for requests that would send a link, and never answered with `429`.                                                                                                                    |
+| `rateLimit.magicLinkRequestPerIp`    | `{ max: 10, windowSeconds: 900 }`  | Magic link requests per client IP. The hard backstop of the two address limits; the only magic link rule that answers `429`.                                                                                                               |
+| `rateLimit.magicLinkVerifyPerIp`     | `{ max: 30, windowSeconds: 900 }`  | Magic link verification attempts per client IP.                                                                                                                                                                                            |
+| `rateLimit.passkeyOptionsPerIp`      | `{ max: 60, windowSeconds: 60 }`   | Passkey challenge creations per client IP — the only unauthenticated challenge endpoint.                                                                                                                                                   |
+| `rateLimit.passkeyAuthenticatePerIp` | `{ max: 30, windowSeconds: 60 }`   | Passkey login verifications per client IP.                                                                                                                                                                                                 |
+| `rateLimit.passkeyRegisterPerUser`   | `{ max: 10, windowSeconds: 3600 }` | Passkey registrations per user.                                                                                                                                                                                                            |
+
+#### Emails
+
+Every option below also exists per context (`contexts.<name>.email.<option>`),
+where it wins over the global value.
+
+| Option                        | Default              | Description                                                                                                                                                                                                                                                             |
+| ----------------------------- | -------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `email.from`                  | `EMAIL_FROM_ADDRESS` | The `from` address, e.g. `'Login <login@example.com>'`.                                                                                                                                                                                                                 |
+| `email.subject`               | localized default    | Magic link subject. A function (`({ context }) => string`) is also accepted.                                                                                                                                                                                            |
+| `email.notifyOnPasskeyAdded`  | `true`               | Send the "new passkey added" security notification to the account owner.                                                                                                                                                                                                |
+| `email.messages`              | –                    | Per-language text overrides, `{ de: { subject: '…' }, fr: { note: '…' } }`. Keys are BCP-47 tags and may name a language the plugin does not ship — that is how an app adds one. Anything not overridden keeps the built-in text (German for `de*`, English otherwise). |
+| `email.translate`             | –                    | `({ template, key, language, defaultText, variables }) => string \| undefined`, called for every text after `email.messages`. Return a string to replace it, `undefined` to keep it.                                                                                    |
+| `email.branding.productName`  | `rpName`             | Product name in the header and copy.                                                                                                                                                                                                                                    |
+| `email.branding.primaryColor` | `'#2563eb'`          | Accent colour of the button and links.                                                                                                                                                                                                                                  |
+| `email.branding.logoUrl`      | –                    | Absolute URL of a logo image shown in the header.                                                                                                                                                                                                                       |
+| `email.branding.footerText`   | product name         | Legal/help text in the footer.                                                                                                                                                                                                                                          |
+| `email.branding.locale`       | request language     | Force a language for every mail, any BCP-47 tag.                                                                                                                                                                                                                        |
+| `email.buildEmailHTML`        | built-in template    | `({ url, language, email, context }) => string` for a fully custom HTML body.                                                                                                                                                                                           |
+
+#### OAuth
+
+| Option                     | Default                                                     | Description                                                                                                 |
+| -------------------------- | ----------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
+| `oauth.providers.google`   | `GOOGLE_OAUTH_CLIENT_ID` / `GOOGLE_OAUTH_CLIENT_SECRET`     | `{ clientId, clientSecret }`.                                                                               |
+| `oauth.providers.facebook` | `FACEBOOK_OAUTH_CLIENT_ID` / `FACEBOOK_OAUTH_CLIENT_SECRET` | `{ clientId, clientSecret }`.                                                                               |
+| `oauth.allowUser`          | –                                                           | Extra guard, same shape as `magicLink.allowUser`.                                                           |
+| `oauth.autoCreateUsers`    | **`false`**                                                 | Create an account for a provider email that has none. Only ever honoured for a **verified** provider email. |
+| `oauth.applicationContext` | `defaultContext`                                            | Application context assigned to users created through OAuth.                                                |
+
+#### Onboarding
+
+| Option            | Default | Description                                                                                                                                                                                                                                |
+| ----------------- | ------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `onboarding.path` | –       | Path of the frontend onboarding UI (string, or `({ context, host }) => string`). When set, users with incomplete profiles are redirected to `<path>?step=onboarding`. Otherwise `returnUrl` is honoured (falling back to the admin route). |
+
+#### Admin UI
+
+| Option                           | Default              | Description                                                                                                                |
+| -------------------------------- | -------------------- | -------------------------------------------------------------------------------------------------------------------------- |
+| `adminUI.enabled`                | `true`               | Inject the login components, the passkey management field and the post-login passkey prompt. Set `false` to wire your own. |
+| `adminUI.context`                | `defaultContext`     | Application context used by the admin login components (magic link + OAuth).                                               |
+| `adminUI.redirectPath`           | Payload admin route  | Where the admin login components redirect after a successful login.                                                        |
+| `adminUI.oauthProviders`         | configured providers | OAuth providers to show login buttons for.                                                                                 |
+| `adminUI.passkeyManagementField` | `enableWebAuthn`     | Inject the passkey management UI field into the users collection.                                                          |
+
+#### Agent login (development only)
+
+| Option                        | Default                             | Description                                                                                                        |
+| ----------------------------- | ----------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
+| `agentLogin.allowedHostnames` | `['localhost', '127.0.0.1', '::1']` | Hostnames the dev-only endpoint answers to.                                                                        |
+| `agentLogin.email`            | `'agent@localhost.dev'`             | Email of the auto-created agent user.                                                                              |
+| `agentLogin.secret`           | `AGENT_AUTO_LOGIN_SECRET`           | Shared secret required as `?secret=`.                                                                              |
+| `agentLogin.userData`         | –                                   | Extra field values for the auto-created agent user, e.g. the role your access rule requires (`{ role: 'admin' }`). |
+
+#### Exported helpers
+
+| Export                                                                               | Purpose                                                                                                                   |
+| ------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------- |
+| `cleanupExpiredAuthRecords(payload, options?)`                                       | Deletes expired challenges, magic link tokens and rate limit counters through the Local API. See _Non-MongoDB databases_. |
+| `issuePayloadSession` / `revokePayloadSession` / `revokeAllPayloadSessions`          | Issue and revoke Payload-native sessions from your own code.                                                              |
+| `evaluateAccess`, `hasAccessRule`, `resolveUserRoles`, `extractUserRoles`            | Re-use the plugin's access decisions (e.g. in your own endpoints).                                                        |
+| `buildMagicLinkEmail`, `buildPasskeyAddedEmail`, `magicLinkCopy`, `passkeyAddedCopy` | Render the plugin's emails or reuse its built-in copy.                                                                    |
+| `resolveRequestLanguage`                                                             | Resolve the email language (BCP-47 tag) for a request.                                                                    |
+| `generateUnusablePassword`                                                           | Random password for an account that should stay passwordless.                                                             |
 
 ### Access control
 
@@ -197,8 +320,9 @@ access: {
   allowedDomains: ['example.com'],
 
   // 3. which fields hold the roles, and how to read them
-  roleFields: ['role'],              // or ['role', 'roles']
-  resolveRoles: undefined,           // built-in resolver is usually enough
+  roleFields: ['role'],                  // or ['role', 'roles']
+  roleDocumentKeys: ['slug', 'id'],      // keys read from a populated role doc
+  resolveRoles: undefined,               // built-in resolver is usually enough
 }
 ```
 
@@ -234,18 +358,22 @@ response as for an unknown address, and no account is ever created because a
 role check failed (a prospective self-registered account has no roles, so
 `allowedRoles` denies it by design).
 
-#### Relationship roles (Sparrer-style `users.roles` → `roles`)
+#### Relationship roles (`users.roles` → `roles`)
 
 Roles are often a relationship instead of a select. The built-in resolver
-understands populated documents (it matches the document's `slug`, `name`,
-`role`, `value`, `title` **and** its id) as well as bare relationship ids:
+understands bare relationship ids and populated documents — by default it
+matches a document's `slug` and its id, and `access.roleDocumentKeys` tells it
+which other keys hold the role name: the relationship below matches `'admin'`
+through `roles.slug` (or through the role document id):
 
 ```ts
 // users.roles: relationship hasMany, relationTo: 'roles'
 // roles: { name: 'Administrator', slug: 'admin' }
 access: {
-  allowedRoles: ['admin'],     // matches roles.slug (or the role document id)
+  allowedRoles: ['admin'], // matches roles.slug (or the role document id)
   roleFields: ['roles'],
+  roleDocumentKeys: ['slug', 'id'], // default; add 'name' if your roles
+  // collection stores the role name there instead
 }
 ```
 
@@ -327,9 +455,27 @@ rateLimit: {
 }
 ```
 
-Counters live in a collection with a MongoDB TTL index and are incremented with
-a single atomic `findOneAndUpdate`, so the limit is identical on every
-serverless instance. Identifiers are hashed before they are stored.
+Counters live in a collection and are incremented with a single atomic
+`findOneAndUpdate`, so the limit is identical on every serverless instance.
+Identifiers are hashed before they are stored.
+
+> **MongoDB-only.** The atomic counting above and the TTL sweep of expired
+> counters/challenges/tokens depend on MongoDB (`findOneAndUpdate`, TTL
+> indexes). On Postgres, SQLite or any other adapter, run
+> [`cleanupExpiredAuthRecords`](#non-mongodb-databases) from a job/cron — the
+> limits themselves are enforced on every adapter, but nothing expires the rows
+> for you.
+
+**Client IP headers are a per-topology decision.** The default is
+environment-aware — `['x-vercel-forwarded-for']` when `VERCEL` is set (Vercel
+replaces that header at its edge), `['x-forwarded-for']` (right-most entry)
+otherwise. The auto-detection is a convenience for one known topology, not a
+statement about yours: **on every deployment where a forwarded header is trusted
+that nothing in front of the app is known to overwrite, the plugin logs a
+startup warning naming the header.** Set `clientIpHeaders` to the header _your_
+edge rewrites (nginx `proxy_add_x_forwarded_for`, Cloudflare, an ALB, …), or to
+`[]` to trust none — all clients then share one bucket, which is safer than
+handing a script a fresh bucket per request.
 
 **Per-address limits only count requests that would send a link.** An attacker
 cannot exhaust the budget of an unknown or disallowed address, and hitting the
@@ -338,6 +484,50 @@ exists. Instead the reply stays generic, no new mail goes out, and the link that
 was delivered last keeps working (its stored expiry is refreshed, up to four
 times the configured validity). The per-IP rule stays the hard backstop and is
 the only magic link limit that answers `429`.
+
+### Non-MongoDB databases
+
+Everything in this plugin is written against Payload's APIs, but two
+optimisations are MongoDB features:
+
+| Concern                          | On MongoDB                                                             | On Postgres / SQLite / …                                    |
+| -------------------------------- | ---------------------------------------------------------------------- | ----------------------------------------------------------- |
+| Expiry of short-lived records    | TTL index on `expiresAt`, created on `onInit` — the database sweeps it | Nothing sweeps the tables: call `cleanupExpiredAuthRecords` |
+| Single-use consumption, counters | Atomic `findOneAndUpdate` (verified by the test suite)                 | Not verified — re-test your adapter before relying on it    |
+
+Expired records are never _valid_: every query in the plugin filters on
+`expiresAt` (and on `consumedAt` for single-use checks), so a missing sweep can
+only cost storage, never a replayed magic link. Run the cleanup on a schedule:
+
+```ts
+// payload.config.ts — a Payload job, or a cron/scheduled route
+import { cleanupExpiredAuthRecords } from '@trieb.work/payload-auth-pwless'
+
+export default buildConfig({
+  jobs: {
+    tasks: [
+      {
+        slug: 'sweep-auth-records',
+        handler: async ({ req }) => cleanupExpiredAuthRecords(req.payload),
+        schedule: [{ cron: '0 * * * *', queue: 'auth-cleanup' }],
+      },
+    ],
+  },
+})
+```
+
+Or from anywhere else with a `payload` instance (a Vercel cron route, a systemd
+timer, a worker):
+
+```ts
+const removed = await cleanupExpiredAuthRecords(payload, { limit: 500 })
+// { webauthnChallenges: 12, magicLinkTokens: 3, rateLimits: 480 }
+```
+
+It deletes through the Local API, so it needs no raw driver access and works
+unchanged on every adapter. Collections that your config does not register (a
+disabled feature, or a slug you overrode) are skipped, and `limit` (default
+`500`) caps how much a single run removes per collection.
 
 ### Emails
 
@@ -358,9 +548,43 @@ email: {
 ```
 
 Emails are rendered as responsive HTML with inline CSS plus a plain-text
-alternative, in German and English (resolved from the branding locale, then the
-request language, then English). Per-context overrides work through
-`contexts.<name>.email`. Custom `buildEmailHTML` templates are used as-is.
+alternative. The built-in copy is German (for `de*`) and English, resolved from
+the branding locale, then the request language. Per-context overrides work
+through `contexts.<name>.email`, and custom `buildEmailHTML` templates are used
+as-is.
+
+#### Rewording and adding languages
+
+The built-in copy is generic on purpose — it names the action, not your product
+or industry. Change single texts, or add a language the plugin does not ship,
+without forking a template:
+
+```ts
+email: {
+  // Per-language overrides. Keys are BCP-47 tags; `fr` is a language the plugin
+  // does not ship, and everything you leave out falls back to the built-in
+  // English text instead of a raw translation key.
+  messages: {
+    de: { subject: 'Ihr Anmeldelink', note: 'Diese E-Mail können Sie ignorieren.' },
+    fr: { subject: 'Votre lien de connexion', title: 'Connexion' },
+  },
+  // Escape hatch for copy that needs variables of its own.
+  translate: ({ key, language, defaultText, variables }) => {
+    if (key !== 'body' || language !== 'fr') return undefined // keep the default
+    return `Bonjour ${variables.recipientName ?? ''}, connectez-vous à ${variables.productName}.`
+  },
+}
+```
+
+`messages` is applied first, key by key (a region-specific entry such as
+`'de-AT'` wins over `'de'`), then `translate` runs for every text —
+`defaultText` is the effective value after `messages` and `variables` are
+already substituted, so a translator can stay partial. Both can also be set per
+context.
+
+The admin UI has the same escape hatch in Payload's own shape: the plugin merges
+its strings into the languages your app configured (`i18n.translations`), and
+your own strings win per key.
 
 ### OAuth (optional)
 
@@ -468,8 +692,14 @@ attacker domain.
   `access.allowedDomains`) — without one, **every** login is denied. Use
   `access.allowAllExistingUsers: true` only if the users collection itself is
   your allowlist.
-- Set `rateLimit.clientIpHeaders` to the header **your** proxy overwrites
-  (`['x-vercel-forwarded-for']` on Vercel — the default there).
+- Set `rateLimit.clientIpHeaders` to the header **your** edge overwrites. The
+  plugin warns on startup for every configured header that nothing in this
+  runtime is known to overwrite, so silence after boot means every header in the
+  list is covered — `['x-vercel-forwarded-for']` on Vercel (auto-detected),
+  otherwise whatever you configured, or `[]` to trust none.
+- On a non-MongoDB adapter, schedule
+  [`cleanupExpiredAuthRecords`](#non-mongodb-databases): TTL indexes are a
+  MongoDB feature, so nothing else expires those rows.
 - Keep `admin.autoRefresh: true` so long-lived sessions actually refresh.
 - Verify your sender domain (SPF/DKIM) and set `EMAIL_FROM_ADDRESS`.
 - Keep `enableAgentLogin` off in production.
@@ -520,14 +750,19 @@ attacker domain.
 - **OAuth is bound to the browser.** The signed `state` (which carries the PKCE
   verifier) is paired with a short-lived HttpOnly nonce cookie, so a callback
   URL cannot be handed to a victim to sign them into somebody else's account.
-- **Only trust forwarded headers your edge overwrites.** On Vercel the default
-  is `['x-vercel-forwarded-for']` (Vercel overwrites it, so rotating it is
-  impossible); everywhere else it is the right-most `x-forwarded-for` entry (the
-  one the closest proxy appended), not the client-claimed first one. If nothing
-  in front of your app overwrites those headers, set `clientIpHeaders: []` —
-  every client then shares one bucket, which is safer than an unlimited
-  per-request budget. If the counter store fails, the limiter degrades to a
-  per-instance in-memory window instead of allowing everything.
+- **Only trust forwarded headers your edge overwrites.** Example: on Vercel the
+  auto-detected default is `['x-vercel-forwarded-for']` (Vercel replaces it at
+  the edge, so rotating it is impossible) — that auto-detection is a convenience
+  for one topology, not a statement that the header is safe anywhere else.
+  Everywhere else the default is the right-most `x-forwarded-for` entry (the one
+  the closest proxy appended), not the client-claimed first one. The plugin
+  warns on startup about **every** configured header that nothing in the current
+  runtime is known to overwrite — including `x-vercel-forwarded-for` on a host
+  that is not Vercel. If nothing in front of your app overwrites those headers,
+  set `clientIpHeaders: []` — every client then shares one bucket, which is
+  safer than an unlimited per-request budget. If the counter store fails, the
+  limiter degrades to a per-instance in-memory window instead of allowing
+  everything.
 - **Timing is padded, not eliminated.** `magicLink.minResponseMs` (default 1200
   ms) answers both the sent and the rejected paths no earlier than the floor.
   That removes the difference while your mail provider is faster than the floor;
@@ -536,7 +771,9 @@ attacker domain.
 - **Atomicity is verified on MongoDB.** Single-use consumption relies on
   `payload.db.updateOne({ where })` matching atomically, which is implemented
   and tested on `@payloadcms/db-mongodb`. Re-verify before using another
-  database adapter.
+  database adapter. The same applies to TTL cleanup of expired records: MongoDB
+  does it through a TTL index, every other adapter needs
+  [`cleanupExpiredAuthRecords`](#non-mongodb-databases) on a schedule.
 - **Log hygiene.** Log lines refer to addresses by a truncated hash, not the raw
   value. `lastLoginIp` intentionally records the resolved client IP, so treat it
   as a hint rather than as proof.
@@ -545,37 +782,43 @@ attacker domain.
 
 v0.3.0 is a **breaking release**. Behaviour and option changes:
 
-| Removed / changed in 0.2.0                                                                                           | 0.3.0                                                                                                                                                                                             |
-| -------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Custom `sessions` collection + `refresh-token` cookie + `/api/auth/refresh` implementation                           | Removed. Sessions are Payload sessions (`payload-token`, `sessions` array). `/api/auth/refresh` is a thin wrapper over `payload.refreshOperation`.                                                |
-| `sessionsCollectionSlug`, `sessionCleanup`, `contexts.*.sessionLifetime`, `tokens.defaultSessionLifetime`            | Removed. Use `tokens.accessTokenLifetime` (Payload's `tokenExpiration`) instead.                                                                                                                  |
-| `magicLink.autoCreateUsers` default `true`                                                                           | Default **`false`**.                                                                                                                                                                              |
-| `enableOAuth` default `true`                                                                                         | Default **`false`**.                                                                                                                                                                              |
-| `webauthn.canManageUser` only                                                                                        | Also `maxPerUser`, `promptAfterLogin`, `promptReminderDays`, `userVerification`.                                                                                                                  |
-| In-memory rate limiting                                                                                              | Database-backed limiter (new `auth-rate-limits` collection).                                                                                                                                      |
-| Challenge inside a signed JWT (`challengeToken` in responses)                                                        | Server-side challenge + HttpOnly challenge cookie. Responses no longer contain `challengeToken`; the shipped components handle this automatically.                                                |
-| `signAccessToken`/`verifyAccessToken`/`signChallengeToken`/`generateDeviceFingerprint` exports                       | Removed (Payload owns session tokens now).                                                                                                                                                        |
-| `AUTH_STRATEGY_NAME` export                                                                                          | Removed (no custom strategy).                                                                                                                                                                     |
-| No access rule configured → every existing user could log in                                                         | **Every login is denied** until `access.isAllowed`/`allowedRoles`/`allowedDomains` is configured, or `access.allowAllExistingUsers: true` is set deliberately. A startup error names the options. |
-| `serverURL` fell back to `http://localhost:3000`                                                                     | **Throws in production** (`NODE_ENV=production`) when neither `serverURL` nor `NEXT_PUBLIC_SERVER_URL` is set.                                                                                    |
-| `rpID` was effectively ignored (derived from the request host)                                                       | The configured `rpID` **wins**, accepts apex + subdomains, and origins that do not live under it are reported on `onInit`.                                                                        |
-| `magicLink.minResponseMs` default `400`                                                                              | Default **`1200`** (above typical mail latency).                                                                                                                                                  |
-| `rateLimit.clientIpHeaders` default `['x-vercel-forwarded-for', 'cf-connecting-ip', 'x-real-ip', 'x-forwarded-for']` | Default is now environment-aware: `['x-vercel-forwarded-for']` on Vercel, otherwise `['x-forwarded-for']` (right-most entry). Configure it explicitly for other topologies.                       |
-| Per-address magic link limit answered `429`                                                                          | Counts only requests that would send, and answers the generic `200` instead — no existence oracle. The last delivered link stays valid.                                                           |
-| Passkey registration accepted any valid session                                                                      | Requires a session younger than `webauthn.registrationMaxSessionAgeSeconds` (default 10 min); otherwise `401 { code: 'reauth_required' }`.                                                        |
-| Payload's password lock blocked every login path                                                                     | Passkey/magic link/OAuth logins ignore the lock and clear it; `accountLockout.blockPasswordlessLogins: true` restores the old behaviour.                                                          |
+| Removed / changed in 0.2.0                                                                                                     | 0.3.0                                                                                                                                                                                             |
+| ------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Custom `sessions` collection + `refresh-token` cookie + `/api/auth/refresh` implementation                                     | Removed. Sessions are Payload sessions (`payload-token`, `sessions` array). `/api/auth/refresh` is a thin wrapper over `payload.refreshOperation`.                                                |
+| `sessionsCollectionSlug`, `sessionCleanup`, `contexts.*.sessionLifetime`, `tokens.defaultSessionLifetime`                      | Removed. Use `tokens.accessTokenLifetime` (Payload's `tokenExpiration`) instead.                                                                                                                  |
+| `magicLink.autoCreateUsers` default `true`                                                                                     | Default **`false`**.                                                                                                                                                                              |
+| `enableOAuth` default `true`                                                                                                   | Default **`false`**.                                                                                                                                                                              |
+| `webauthn.canManageUser` only                                                                                                  | Also `maxPerUser`, `promptAfterLogin`, `promptReminderDays`, `userVerification`.                                                                                                                  |
+| In-memory rate limiting                                                                                                        | Database-backed limiter (new `auth-rate-limits` collection).                                                                                                                                      |
+| Challenge inside a signed JWT (`challengeToken` in responses)                                                                  | Server-side challenge + HttpOnly challenge cookie. Responses no longer contain `challengeToken`; the shipped components handle this automatically.                                                |
+| `signAccessToken`/`verifyAccessToken`/`signChallengeToken`/`generateDeviceFingerprint` exports                                 | Removed (Payload owns session tokens now).                                                                                                                                                        |
+| `AUTH_STRATEGY_NAME` export                                                                                                    | Removed (no custom strategy).                                                                                                                                                                     |
+| No access rule configured → every existing user could log in                                                                   | **Every login is denied** until `access.isAllowed`/`allowedRoles`/`allowedDomains` is configured, or `access.allowAllExistingUsers: true` is set deliberately. A startup error names the options. |
+| `serverURL` fell back to `http://localhost:3000`                                                                               | **Throws in production** (`NODE_ENV=production`) when neither `serverURL` nor `NEXT_PUBLIC_SERVER_URL` is set.                                                                                    |
+| `rpID` was effectively ignored (derived from the request host)                                                                 | The configured `rpID` **wins**, accepts apex + subdomains, and origins that do not live under it are reported on `onInit`.                                                                        |
+| `magicLink.minResponseMs` default `400`                                                                                        | Default **`1200`** (above typical mail latency).                                                                                                                                                  |
+| `rateLimit.clientIpHeaders` default `['x-vercel-forwarded-for', 'cf-connecting-ip', 'x-real-ip', 'x-forwarded-for']`           | Default is now environment-aware: `['x-vercel-forwarded-for']` on Vercel, otherwise `['x-forwarded-for']` (right-most entry). Configure it explicitly for other topologies.                       |
+| Per-address magic link limit answered `429`                                                                                    | Counts only requests that would send, and answers the generic `200` instead — no existence oracle. The last delivered link stays valid.                                                           |
+| Passkey registration accepted any valid session                                                                                | Requires a session younger than `webauthn.registrationMaxSessionAgeSeconds` (default 10 min); otherwise `401 { code: 'reauth_required' }`.                                                        |
+| Payload's password lock blocked every login path                                                                               | Passkey/magic link/OAuth logins ignore the lock and clear it; `accountLockout.blockPasswordlessLogins: true` restores the old behaviour.                                                          |
+| Populated role documents were matched against an internal list of field names (`slug`, `name`, `role`, `value`, `title`, `id`) | Matched against `access.roleDocumentKeys` (default **`['slug', 'id']`**, plus the id). Apps whose roles collection uses another field name must list it.                                          |
+| Email texts were fixed in the package                                                                                          | `email.messages` (per language) and `email.translate` reword or add languages without forking; the default copy is unchanged (German + English).                                                  |
+| `@payloadcms/translations` was a hard dependency                                                                               | Now a **peer dependency** (range `^3.0.0`, aligned with `payload`), so a host app keeps exactly one copy.                                                                                         |
+| No cleanup path for expired rows on non-MongoDB adapters                                                                       | `cleanupExpiredAuthRecords(payload)` sweeps challenges, magic link tokens and rate limits through the Local API — TTL cleanup stays MongoDB-only.                                                 |
 
 Also:
 
-- Add a MongoDB TTL-capable setup (MongoDB Atlas/Self-hosted) — the plugin
-  creates TTL indexes on `expiresAt` in its three short-lived collections on
-  `onInit`. Payload's field config cannot express `expireAfterSeconds`, so the
-  indexes are created directly on the mongoose adapter and queries filter on
-  `expiresAt` as well, meaning a delayed sweep can never resurrect an expired
-  record.
-- The plugin now injects German **and** English into `config.i18n`. The app's
-  own `supportedLanguages` entries win, so removing German is a one-line
-  override.
+- On MongoDB the plugin creates TTL indexes on `expiresAt` in its three
+  short-lived collections on `onInit`. Payload's field config cannot express
+  `expireAfterSeconds`, so the indexes are created directly on the mongoose
+  adapter, and queries filter on `expiresAt` as well, meaning a delayed sweep
+  can never resurrect an expired record. **On any other adapter** nothing
+  expires those rows: schedule
+  [`cleanupExpiredAuthRecords`](#non-mongodb-databases).
+- The plugin no longer _adds_ languages to `config.i18n`. It merges its German
+  and English strings into the languages your app already supports (English copy
+  for any other language), and your own `i18n.translations` win per key. An app
+  that configured no i18n keeps Payload's English-only default.
 - Left-over documents in a v0.2.0 `sessions` collection can be dropped; nothing
   reads them any more. Note that all existing users are signed out once (tokens
   change shape).
@@ -586,11 +829,14 @@ Also:
   configured `rpID` now wins over the request host, the existing credentials
   keep working. Changing the rpID after cutover would invalidate every passkey.
 - **Set an access rule before you upgrade.** Without one, the plugin denies all
-  logins (that is the point). For a Sparrer-style setup that means
+  logins (that is the point). For relationship roles that means
   `access: { allowedRoles: ['admin', 'editor'], roleFields: ['roles'] }`.
 - **Roles are now read with `depth: 1`** (and can be customized with
   `access.resolveRoles`), so relationship roles work — including for Payload's
-  own password login. Nothing to change if you use a plain `select` role.
+  own password login. A populated role document is matched by `slug` and id by
+  default; list the field your roles collection uses in
+  `access.roleDocumentKeys` (`['name']`, `['slug', 'name']`, …). Nothing to
+  change if you use a plain `select` role.
 - **Passwordless logins no longer respect the password lockout.** A passkey,
   magic link or OAuth login succeeds on a locked account and clears the lock.
   Set `accountLockout.blockPasswordlessLogins: true` if you relied on the lock
@@ -627,7 +873,14 @@ translations.
 ### Translations
 
 Strings live in the `payloadAuthPlugin` namespace and follow the admin panel's
-language switcher. Override them from your app:
+language switcher. The plugin never adds a language: it merges its copy into the
+languages **your app already supports** (German copy for `de`, English copy for
+every other language you configured), and it never touches
+`i18n.supportedLanguages`. An app that configured `fr` but no `de` therefore
+gets English plugin strings inside French, not a surprise German language, and
+an app that configured nothing keeps Payload's English-only default.
+
+Override any string from your app — your keys win over the plugin's, per key:
 
 ```ts
 i18n: {
