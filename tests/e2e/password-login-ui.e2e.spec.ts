@@ -1,4 +1,4 @@
-import { expect, test } from '@playwright/test'
+import { expect, type Page, test } from '@playwright/test'
 
 /**
  * `passwordLogin.enabled` is off in the dev app, so Payload's email + password
@@ -25,3 +25,21 @@ test('the forgot-password page explains that password login is disabled', async 
   await expect(page.locator('form, input')).toHaveCount(0)
   await expect(page.locator('a[href$="/admin/login"]')).toBeVisible()
 })
+
+// Regression: Payload's `t()` only splits keys on ':', so a plugin key written
+// with a '.' below the namespace came back as the raw key and the whole plugin UI
+// rendered `payloadAuthPlugin:…` instead of text.
+const rendered = {
+  // The plugin's magic-link form, or the notice that replaces the forgot view.
+  '/admin/forgot': (page: Page) => page.getByRole('heading', { level: 1 }),
+  '/admin/login': (page: Page) => page.getByRole('textbox').first(),
+}
+
+for (const [path, anchor] of Object.entries(rendered)) {
+  test(`${path} renders translated plugin copy, not raw translation keys`, async ({ page }) => {
+    await page.goto(path)
+    await expect(anchor(page)).toBeVisible()
+
+    await expect(page.locator('body')).not.toContainText('payloadAuthPlugin:')
+  })
+}
