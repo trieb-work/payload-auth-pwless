@@ -49,7 +49,8 @@ function isUnchanged(previous: unknown, next: unknown): boolean {
 
 /**
  * Clears a user's `sessions` array when their roles, email or application
- * context change.
+ * context change — whoever makes the change, and whether or not the updated
+ * document exposes `sessions` to the acting user.
  *
  * Every refresh re-checks the access rules (see `beforeOperation`), but a role
  * that is removed in the admin panel would otherwise leave that user with a
@@ -81,13 +82,13 @@ export function createRevokeSessionsOnAccessChangeHook(
       return doc
     }
 
-    const sessions = (doc as { sessions?: unknown[] }).sessions
-
-    if (!Array.isArray(sessions) || sessions.length === 0) {
-      return doc
-    }
-
     try {
+      // Deliberately not conditional on `doc.sessions`: Payload's `sessions`
+      // field is only readable by the user it belongs to, so when another user
+      // (an admin, a REST client, a Local API call with `overrideAccess: false`)
+      // makes the change, the `doc` passed to this hook has no `sessions` at
+      // all. Clearing an already empty array is harmless.
+      //
       // Raw adapter write: clearing `sessions` must not re-enter the hook chain.
       await revokeAllPayloadSessions({
         payload: req.payload,
