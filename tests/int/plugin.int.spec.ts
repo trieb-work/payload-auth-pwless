@@ -453,6 +453,39 @@ describe('another user changing a tracked field revokes the sessions (real Paylo
 
     expect(await sessionsOf(targetId)).toHaveLength(1)
   })
+
+  it('keeps the sessions when a select-limited update renames the user, and still revokes on a role change', async () => {
+    const admin = await actingAdmin('int-revoke-admin-4@example.com')
+    const targetId = await createUser('int-revoke-target-4@example.com', 'editor')
+    const token = await issueToken(targetId, '10.81.0.4')
+
+    // `select` strips `role` and `email` from the returned doc; that must not look
+    // like a change of those fields.
+    await payload.update({
+      id: targetId,
+      collection: usersSlug,
+      data: { name: 'Renamed via select' },
+      overrideAccess: false,
+      select: { name: true },
+      user: admin,
+    })
+
+    expect(await sessionsOf(targetId)).toHaveLength(1)
+    await expect(
+      payload.auth({ headers: new Headers({ cookie: `payload-token=${token}` }) }),
+    ).resolves.toMatchObject({ user: { id: targetId } })
+
+    await payload.update({
+      id: targetId,
+      collection: usersSlug,
+      data: { role: 'viewer' },
+      overrideAccess: false,
+      select: { name: true },
+      user: admin,
+    })
+
+    expect(await sessionsOf(targetId)).toHaveLength(0)
+  })
 })
 
 describe('Payload password endpoints stay closed by default (real MongoDB)', () => {
