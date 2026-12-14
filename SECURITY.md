@@ -20,5 +20,6 @@ Please include:
 - steps to reproduce or a proof of concept,
 - the impact you expect.
 
-We will acknowledge your report, keep you updated while we investigate, and
-credit you in the advisory unless you prefer to stay anonymous.
+We aim to acknowledge reports within 5 business days. We will keep you updated
+while we investigate, and credit you in the advisory unless you prefer to stay
+anonymous.

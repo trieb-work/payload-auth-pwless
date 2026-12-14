@@ -8,6 +8,7 @@ updates:
     cooldown:
       default-days: 7
     open-pull-requests-limit: 5
+    labels: [dependencies]
     groups:
       dev-dependencies:
         dependency-type: development
@@ -22,6 +23,7 @@ updates:
       day: monday
     cooldown:
       default-days: 7
+    labels: [dependencies, no-changeset]
     groups:
       github-actions:
         patterns: ["*"]
