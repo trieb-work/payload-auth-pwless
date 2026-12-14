@@ -352,6 +352,109 @@ describe("Payload's native refresh enforces the access rules (real MongoDB)", ()
   })
 })
 
+describe('another user changing a tracked field revokes the sessions (real Payload)', () => {
+  async function sessionsOf(userId: string): Promise<unknown[]> {
+    const stored = (await payload.db.findOne({
+      collection: usersSlug,
+      where: { id: { equals: userId } },
+    })) as unknown as { sessions?: unknown[] }
+
+    return stored.sessions ?? []
+  }
+
+  async function issueToken(userId: string, ip: string): Promise<string> {
+    const session = await issuePayloadSession({
+      loginMethod: 'magic-link-verify',
+      payload,
+      req: makeRequestFrom({}, ip),
+      userId,
+      usersSlug,
+    })
+
+    return session.token
+  }
+
+  async function actingAdmin(email: string) {
+    const adminId = await createUser(email, 'admin')
+    const admin = await payload.findByID({
+      id: adminId,
+      collection: usersSlug,
+      overrideAccess: true,
+    })
+
+    return { ...admin, collection: usersSlug } as never
+  }
+
+  it('drops the target sessions when a second admin changes the role (overrideAccess: false)', async () => {
+    const admin = await actingAdmin('int-revoke-admin@example.com')
+    const targetId = await createUser('int-revoke-target@example.com', 'admin')
+    const token = await issueToken(targetId, '10.81.0.1')
+
+    expect(await sessionsOf(targetId)).toHaveLength(1)
+    await expect(
+      payload.auth({ headers: new Headers({ cookie: `payload-token=${token}` }) }),
+    ).resolves.toMatchObject({ user: { id: targetId } })
+
+    const updated = await payload.update({
+      id: targetId,
+      collection: usersSlug,
+      data: { role: 'viewer' },
+      overrideAccess: false,
+      user: admin,
+    })
+
+    // Payload hides `sessions` from everyone but the owner, so the hook sees none
+    // on the updated doc; the revoke must happen regardless.
+    expect(updated.id).toBe(targetId)
+    expect(await sessionsOf(targetId)).toHaveLength(0)
+    await expect(
+      payload.auth({ headers: new Headers({ cookie: `payload-token=${token}` }) }),
+    ).resolves.toMatchObject({ user: null })
+  })
+
+  it('drops the target sessions when a second admin changes the application context', async () => {
+    const admin = await actingAdmin('int-revoke-admin-2@example.com')
+    const targetId = await createUser('int-revoke-target-2@example.com', 'editor')
+    const token = await issueToken(targetId, '10.81.0.2')
+    const before = await payload.findByID({
+      id: targetId,
+      collection: usersSlug,
+      overrideAccess: true,
+    })
+
+    await payload.update({
+      id: targetId,
+      collection: usersSlug,
+      data: {
+        applicationContext: before.applicationContext === 'backoffice' ? 'app' : 'backoffice',
+      },
+      overrideAccess: false,
+      user: admin,
+    })
+
+    expect(await sessionsOf(targetId)).toHaveLength(0)
+    await expect(
+      payload.auth({ headers: new Headers({ cookie: `payload-token=${token}` }) }),
+    ).resolves.toMatchObject({ user: null })
+  })
+
+  it('keeps the sessions when an unrelated field changes', async () => {
+    const admin = await actingAdmin('int-revoke-admin-3@example.com')
+    const targetId = await createUser('int-revoke-target-3@example.com', 'editor')
+    await issueToken(targetId, '10.81.0.3')
+
+    await payload.update({
+      id: targetId,
+      collection: usersSlug,
+      data: { name: 'Renamed' },
+      overrideAccess: false,
+      user: admin,
+    })
+
+    expect(await sessionsOf(targetId)).toHaveLength(1)
+  })
+})
+
 describe('Payload password endpoints stay closed by default (real MongoDB)', () => {
   // Random per run: nothing in the repository is a usable credential.
   const password = generateUnusablePassword()
