@@ -100,8 +100,22 @@ errors, `.error()` for unexpected failures.
 - Never bypass the `allowedHostnames` check in the agent-login endpoint.
 - `returnUrl` values must always be validated as same-origin path-relative URLs
   before being used in a redirect.
-- Keep `disableLocalStrategy: true` — do not re-enable Payload's built-in
-  email+password strategy.
+- Never override `auth.strategies` and never set `auth.disableLocalStrategy`.
+  Payload only registers its `local-jwt` strategy, injects the `sessions` array
+  field and lets refresh extend a session while the local strategy is enabled —
+  removing it breaks session parity (this was the root cause of the v0.2.0
+  "logged out after 15 minutes" bug).
+- Session tokens must always be produced by `issuePayloadSession()`
+  (`src/utilities/nativeSession.ts`), i.e. with `payload.secret`, the
+  collection's `tokenExpiration` and Payload's cookie helper. Never hand-sign an
+  auth JWT.
+- Never trust a user id from a request body: credentials, sessions and magic
+  links are always bound to the authenticated session user.
+- Keep the internal collections (`webauthn-credentials`, `webauthn-challenges`,
+  `magic-link-tokens`, `auth-rate-limits`) closed to the generic API — they are
+  only written through the plugin's endpoints and the Local API.
+- Magic link responses must stay identical for existing, unknown and disallowed
+  addresses (no account enumeration).
 
 ### 6. Code style
 
@@ -159,15 +173,18 @@ database is required for local testing.
 src/
   plugin.ts            # main plugin factory
   types.ts             # config types + resolveOptions
-  collections/         # Sessions, WebAuthnCredentials
+  collections/         # WebAuthnCredentials, WebAuthnChallenges, MagicLinkTokens, AuthRateLimits
+  components/          # admin UI components + shared browser helpers
   endpoints/           # one file per auth flow
   fields/              # userFields builder
   hooks/               # afterLogin hook
-  utilities/           # tokens, session, rateLimit, …
+  i18n/                # German + English admin translations
+  utilities/           # nativeSession, tokens, rateLimiter, webauthnChallenges, …
   exports/client.ts    # public React component exports
   index.ts             # public API surface
 
 tests/
+  helpers/             # in-memory Payload mock for unit tests
   int/                 # vitest integration tests (real Payload + Mongo)
   e2e/                 # Playwright specs
 
