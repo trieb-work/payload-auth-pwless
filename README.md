@@ -270,7 +270,9 @@ where it wins over the global value.
 
 Payload's own email+password endpoints. They are **off by default**, which is
 what a passwordless-only v0.2.0 install did through
-`disableLocalStrategy: true`.
+`disableLocalStrategy: true`. While they are off, the admin login view hides the
+password form and the forgot-password and create-first-user views show a notice
+instead (see _Password login_ under Migration).
 
 | Option                  | Default     | Description                                                                                                                                                                                                                                                                                             |
 | ----------------------- | ----------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -812,8 +814,11 @@ attacker domain.
   when the data changed behind the plugin's back. On top of that an
   `afterChange` hook clears the `sessions` array the moment roles, email,
   application context or any field listed in `access.revokeSessionsOnFields`
-  change. `access.revokeSessionsOnAccessChange: false` turns the hook off (the
-  refresh check stays).
+  change — whoever makes the change (an admin in the admin panel, REST, the
+  Local API with `overrideAccess: false`) and even though Payload hides
+  `sessions` from everyone but the owner of the document.
+  `access.revokeSessionsOnAccessChange: false` turns the hook off (the refresh
+  check stays).
 - **Password lockout does not lock out passkeys.** Payload's
   `maxLoginAttempts`/`lockTime` lock exists to stop password guessing. Blocking
   passkey, magic link and OAuth logins with it would let an attacker who knows
@@ -895,7 +900,7 @@ v0.3.0 is a **breaking release**. This table compares against the published
 | `serverURL` fell back to `http://localhost:3000`.                                                                                                                                                                                                                                                                          | **Throws in production** (`NODE_ENV=production`) when neither `serverURL` nor `NEXT_PUBLIC_SERVER_URL` is set.                                                                                                                                                                                             |
 | Client IP = first `x-forwarded-for` entry (client-claimed), no configuration.                                                                                                                                                                                                                                              | `rateLimit.clientIpHeaders` (default `['x-forwarded-for']`, **right-most** entry, `forwardedForIndex`). Requests without a trusted IP share one bucket. Nothing is auto-detected: on Vercel set `['x-vercel-forwarded-for']` yourself.                                                                     |
 | Password lockout blocked every login path.                                                                                                                                                                                                                                                                                 | Passkey/magic link/OAuth ignore Payload's password lock and clear it; `accountLockout.blockPasswordlessLogins: true` restores the old behaviour.                                                                                                                                                           |
-| Role documents matched against an internal list of field names.                                                                                                                                                                                                                                                            | Matched against `access.roleDocumentKeys` (default `['slug', 'id']`, the id always included). Apps whose roles collection stores the name elsewhere must list the field.                                                                                                                                   |
+| 0.2.0 had no role matching at all (no `access` option).                                                                                                                                                                                                                                                                    | **New:** `access.allowedRoles` / `access.roleFields` match roles, populated role documents are read through `access.roleDocumentKeys` (default `['slug', 'id']`, the id always included). Apps whose roles collection stores the name elsewhere must list the field.                                       |
 | English-only emails and admin UI strings; fire-and-forget mail send.                                                                                                                                                                                                                                                       | German + English emails (`email.messages` / `email.translate` to reword or add languages) and admin UI through Payload's i18n (merged into the languages your app configured); mail is awaited so serverless runtimes cannot drop it.                                                                      |
 | Exports `signAccessToken`, `verifyAccessToken`, `generateDeviceFingerprint`, `createSession`, `invalidate*Session*`, `cleanupExpiredSessions`, `buildSessionsCollection`, `buildAuthCookieHeader`, `buildClearCookieHeader`, `generateSecureToken`, `buildDefaultMagicLinkEmail`, `AUTH_STRATEGY_NAME`, `DEFAULT_SESSION*` | Removed. Use `issuePayloadSession` / `revokePayloadSession` / `revokeAllPayloadSessions` and `buildMagicLinkEmail`. New helpers: `cleanupExpiredAuthRecords`, `evaluateAccess`, `generateUnusablePassword` and friends.                                                                                    |
 | `@simplewebauthn/*` and `jose` dependencies only.                                                                                                                                                                                                                                                                          | New **peer** dependency `@payloadcms/translations` (installed with Payload). No new runtime dependencies.                                                                                                                                                                                                  |
@@ -914,6 +919,23 @@ without a passkey or a magic link.
 Create your first admin through a seed script, a migration or the Local API
 (`payload.create({ collection: 'users', data: { email, password: generateUnusablePassword(), role: 'admin' } })`);
 the public first-user registration page is closed while password login is off.
+
+With `adminUI.enabled` (the default) and password login off, the plugin also
+cleans up Payload's admin UI, which renders the password form whenever the local
+strategy is registered:
+
+- the email + password form and its "Forgot password?" link on the login view
+  are hidden with a stylesheet injected through `admin.components.beforeLogin`
+  (the markup stays in the page — the `403` guard is what actually protects the
+  endpoints);
+- the `forgot` and `createFirstUser` admin views are replaced by a short notice
+  with a link back to the login view. Views your app configured itself under
+  those keys are left alone.
+
+On an empty database Payload still redirects the admin panel to
+`/admin/create-first-user`; that page now explains how to bootstrap instead of
+showing a form whose submit would answer `403`. With `adminUI.enabled: false`
+the plugin does not touch the admin UI at all.
 
 ### Also
 
