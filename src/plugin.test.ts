@@ -207,14 +207,60 @@ describe('authPlugin config transformation', () => {
     expect(plugin.magicLink.sent).toBe(pluginTranslations.de.payloadAuthPlugin.magicLink.sent)
   })
 
-  it('injects the login components', () => {
+  it('injects the login components and the passkey prompt', () => {
     const components = apply().admin?.components as {
       afterLogin: { path: string }[]
+      beforeDashboard: { path: string }[]
       beforeLogin: { path: string }[]
     }
 
     expect(components.beforeLogin[0].path).toContain('AdminMagicLinkLogin')
     expect(components.afterLogin[0].path).toContain('AdminLoginButtons')
+    expect(components.beforeDashboard[0].path).toContain('AddPasskeyPrompt')
+  })
+
+  describe("Payload's configured API route", () => {
+    type Injected = { clientProps?: Record<string, unknown>; path: string }
+
+    function injected(config: Config) {
+      const components = config.admin?.components as {
+        afterLogin: Injected[]
+        beforeDashboard: Injected[]
+        beforeLogin: Injected[]
+      }
+      const passkeyField = usersCollection(config).fields.find(
+        (field) => 'name' in field && field.name === 'passkeyManagement',
+      ) as unknown as { admin: { components: { Field: Injected } } }
+
+      return { components, passkeyField: passkeyField.admin.components.Field }
+    }
+
+    it('defaults the admin components to /api', () => {
+      const { components, passkeyField } = injected(apply())
+
+      expect(components.beforeLogin[0].clientProps?.apiBase).toBe('/api')
+      expect(components.afterLogin[0].clientProps?.apiBase).toBe('/api')
+      expect(components.beforeDashboard[0].clientProps?.apiBase).toBe('/api')
+      expect(passkeyField.clientProps?.apiBase).toBe('/api')
+    })
+
+    it('hands routes.api and serverURL to every injected component', () => {
+      const config = authPlugin({ serverURL: 'https://example.com' })({
+        ...incomingConfig(),
+        routes: { admin: '/admin', api: '/cms-api' },
+        serverURL: 'https://cms.example.com',
+      } as unknown as Config) as Config
+      const { components, passkeyField } = injected(config)
+
+      for (const component of [
+        components.beforeLogin[0],
+        components.afterLogin[0],
+        components.beforeDashboard[0],
+        passkeyField,
+      ]) {
+        expect(component.clientProps?.apiBase).toBe('https://cms.example.com/cms-api')
+      }
+    })
   })
 
   it('does not inject admin components when adminUI is disabled', () => {
@@ -223,6 +269,14 @@ describe('authPlugin config transformation', () => {
 
     expect(components?.beforeLogin ?? []).toHaveLength(0)
     expect(components?.afterLogin ?? []).toHaveLength(0)
+  })
+
+  it('omits the passkey prompt when it is switched off', () => {
+    const components = apply({ webauthn: { promptAfterLogin: false } }).admin?.components as {
+      beforeDashboard?: unknown[]
+    }
+
+    expect(components.beforeDashboard ?? []).toHaveLength(0)
   })
 
   it('creates MongoDB TTL indexes during onInit without breaking an existing onInit', async () => {

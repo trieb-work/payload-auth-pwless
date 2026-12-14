@@ -320,12 +320,16 @@ function injectAdminComponents(
 
   const beforeLogin = [...(admin?.components?.beforeLogin || [])]
   const afterLogin = [...(admin?.components?.afterLogin || [])]
+  const beforeDashboard = [...(admin?.components?.beforeDashboard || [])]
 
   if (options.enableMagicLink) {
     beforeLogin.push({
       clientProps: {
+        apiBase: options.clientApiBase,
         context: options.adminUI.context,
+        promptAfterLogin: options.webauthn.promptAfterLogin,
         redirectPath,
+        showPasskey: options.enableWebAuthn,
       },
       path: '@trieb.work/payload-auth-pwless/client#AdminMagicLinkLogin',
     })
@@ -334,12 +338,26 @@ function injectAdminComponents(
   if (options.enableWebAuthn || options.adminUI.oauthProviders.length > 0) {
     afterLogin.push({
       clientProps: {
+        apiBase: options.clientApiBase,
         context: options.adminUI.context,
         oauthProviders: options.adminUI.oauthProviders,
+        promptAfterLogin: options.webauthn.promptAfterLogin,
         redirectPath,
         showPasskey: options.enableWebAuthn,
       },
       path: '@trieb.work/payload-auth-pwless/client#AdminLoginButtons',
+    })
+  }
+
+  if (options.enableWebAuthn && options.webauthn.promptAfterLogin) {
+    // "Add a passkey for this device?" prompt after a successful login. The
+    // dismissal is remembered per device for `promptReminderDays`.
+    beforeDashboard.push({
+      clientProps: {
+        apiBase: options.clientApiBase,
+        reminderDays: options.webauthn.promptReminderDays,
+      },
+      path: '@trieb.work/payload-auth-pwless/client#AddPasskeyPrompt',
     })
   }
 
@@ -348,6 +366,7 @@ function injectAdminComponents(
     components: {
       ...(admin?.components || {}),
       afterLogin,
+      beforeDashboard,
       beforeLogin,
     },
   }

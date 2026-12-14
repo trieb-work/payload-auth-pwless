@@ -8,11 +8,15 @@
  * not bundle a stylesheet or depend on a UI library.
  */
 
-import type { AuthenticationResponseJSON, RegistrationResponseJSON } from '@simplewebauthn/browser'
-
-import { startAuthentication, startRegistration } from '@simplewebauthn/browser'
 import { useRouter, useSearchParams } from 'next/navigation'
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
+
+import {
+  authenticateWithPasskey,
+  DEFAULT_API_BASE,
+  guessDeviceName,
+  registerPasskey,
+} from './shared/passkeyClient'
 
 type LoginStep = 'add-passkey' | 'email' | 'magic-link-sent' | 'onboarding' | 'success'
 
@@ -86,6 +90,13 @@ const DEFAULT_COPY: Required<LoginFormCopy> = {
 }
 
 export interface LoginFormProps {
+  /**
+   * Base URL of Payload's REST API: your `serverURL` plus `routes.api` (this form
+   * runs in your own frontend, outside the admin panel, so it cannot read the
+   * Payload config itself).
+   * @default '/api'
+   */
+  apiBase?: string
   /**
    * Application context to attach to this login (e.g. distinguishes
    * multiple frontends served by the same Payload instance). Only sent to
@@ -188,10 +199,11 @@ function FacebookGlyph({ className }: { className?: string }) {
  * Passwordless login flow: email magic link, optional passkey (WebAuthn),
  * optional Google/Facebook OAuth, and a short onboarding step for new users.
  * Talks directly to this plugin's own REST endpoints
- * (`/api/auth/magic-link/*`, `/api/auth/webauthn/*`, `/api/auth/onboarding`,
- * `/api/auth/oauth/*`).
+ * (`<apiBase>/auth/magic-link/*`, `<apiBase>/auth/webauthn/*`,
+ * `<apiBase>/auth/onboarding`, `<apiBase>/auth/oauth/*`).
  */
 export function LoginForm({
+  apiBase = DEFAULT_API_BASE,
   applicationContext,
   className,
   copy: copyOverrides,
@@ -227,7 +239,7 @@ export function LoginForm({
     }
 
     try {
-      const res = await fetch('/api/auth/webauthn/has-credentials', {
+      const res = await fetch(`${apiBase}/auth/webauthn/has-credentials`, {
         headers: { 'Content-Type': 'application/json' },
         method: 'POST',
       })
@@ -250,19 +262,25 @@ export function LoginForm({
       setStep('success')
       setTimeout(() => router.push(returnUrl), 1000)
     }
-  }, [enablePasskey, returnUrl, router])
+  }, [apiBase, enablePasskey, returnUrl, router])
+
+  const verifiedToken = useRef<null | string>(null)
 
   const verifyMagicLink = useCallback(
-    async (token: string, signal?: AbortSignal) => {
+    async (token: string) => {
       setIsLoading(true)
       setError(null)
 
+      // Keep the single-use token out of the address bar and browser history.
+      if (typeof window !== 'undefined') {
+        window.history.replaceState(null, '', window.location.pathname)
+      }
+
       try {
-        const res = await fetch('/api/auth/magic-link/verify', {
+        const res = await fetch(`${apiBase}/auth/magic-link/verify`, {
           body: JSON.stringify({ token }),
           headers: { 'Content-Type': 'application/json' },
           method: 'POST',
-          signal,
         })
 
         if (!res.ok) {
@@ -278,16 +296,13 @@ export function LoginForm({
           await checkAndShowPasskeyPrompt()
         }
       } catch (err) {
-        if (err instanceof Error && err.name === 'AbortError') {
-          return
-        }
         setError(err instanceof Error ? err.message : copy.errorGeneric)
         setStep('email')
       } finally {
         setIsLoading(false)
       }
     },
-    [checkAndShowPasskeyPrompt, copy.errorGeneric, enableOnboarding],
+    [apiBase, checkAndShowPasskeyPrompt, copy.errorGeneric, enableOnboarding],
   )
 
   // Check for magic link token in URL and handle onboarding step from OAuth redirect
@@ -301,9 +316,15 @@ export function LoginForm({
     }
 
     if (token) {
-      const controller = new AbortController()
-      void verifyMagicLink(token, controller.signal)
-      return () => controller.abort()
+      // Single use: verify each token once and never cancel the request. The
+      // server consumes the link on the first request, and a re-run of this
+      // effect (StrictMode, the address-bar clean-up) must not repeat it or drop
+      // a response that already succeeded.
+      if (verifiedToken.current !== token) {
+        verifiedToken.current = token
+        void verifyMagicLink(token)
+      }
+      return
     }
 
     if (enableOnboarding && stepParam === 'onboarding') {
@@ -334,7 +355,7 @@ export function LoginForm({
         body.applicationContext = applicationContext
       }
 
-      const res = await fetch('/api/auth/magic-link/request', {
+      const res = await fetch(`${apiBase}/auth/magic-link/request`, {
         body: JSON.stringify(body),
         headers: { 'Content-Type': 'application/json' },
         method: 'POST',
@@ -358,39 +379,12 @@ export function LoginForm({
     setError(null)
 
     try {
-      // Get authentication options from server
-      const optionsRes = await fetch('/api/auth/webauthn/authenticate-options', {
-        body: JSON.stringify({}),
-        headers: { 'Content-Type': 'application/json' },
-        method: 'POST',
-      })
+      // The WebAuthn ceremony (options → browser prompt → verify) is bound to
+      // this browser through a short-lived HttpOnly challenge cookie, so no
+      // challenge value is passed through the component.
+      const result = await authenticateWithPasskey({ apiBase, mediation: 'optional' })
 
-      if (!optionsRes.ok) {
-        throw new Error(copy.errorGeneric)
-      }
-
-      const { challengeToken, options } = await optionsRes.json()
-
-      // Trigger browser passkey dialog
-      const credential: AuthenticationResponseJSON = await startAuthentication({
-        optionsJSON: options,
-      })
-
-      // Verify with server
-      const verifyRes = await fetch('/api/auth/webauthn/authenticate-verify', {
-        body: JSON.stringify({ challengeToken, response: credential }),
-        headers: { 'Content-Type': 'application/json' },
-        method: 'POST',
-      })
-
-      if (!verifyRes.ok) {
-        const data = await verifyRes.json()
-        throw new Error(data.error || copy.errorGeneric)
-      }
-
-      const data = await verifyRes.json()
-
-      if (enableOnboarding && data.needsOnboarding) {
+      if (enableOnboarding && result.needsOnboarding) {
         setStep('onboarding')
       } else {
         await checkAndShowPasskeyPrompt()
@@ -411,29 +405,7 @@ export function LoginForm({
     setError(null)
 
     try {
-      const optionsRes = await fetch('/api/auth/webauthn/register-options', {
-        headers: { 'Content-Type': 'application/json' },
-        method: 'POST',
-      })
-
-      if (!optionsRes.ok) {
-        throw new Error(copy.errorGeneric)
-      }
-
-      const { challengeToken, options } = await optionsRes.json()
-
-      const credential: RegistrationResponseJSON = await startRegistration({ optionsJSON: options })
-
-      const verifyRes = await fetch('/api/auth/webauthn/register-verify', {
-        body: JSON.stringify({ challengeToken, response: credential }),
-        headers: { 'Content-Type': 'application/json' },
-        method: 'POST',
-      })
-
-      if (!verifyRes.ok) {
-        const data = await verifyRes.json()
-        throw new Error(data.error || copy.errorGeneric)
-      }
+      await registerPasskey(guessDeviceName(), apiBase)
 
       setStep('success')
       setTimeout(() => router.push(returnUrl), 1000)
@@ -449,7 +421,7 @@ export function LoginForm({
     setError(null)
 
     try {
-      const res = await fetch('/api/auth/onboarding', {
+      const res = await fetch(`${apiBase}/auth/onboarding`, {
         body: JSON.stringify({ firstName, lastName }),
         headers: { 'Content-Type': 'application/json' },
         method: 'POST',
@@ -473,7 +445,7 @@ export function LoginForm({
       context: applicationContext || '',
       returnUrl,
     })
-    window.location.href = `/api/auth/oauth/google?${params}`
+    window.location.href = `${apiBase}/auth/oauth/google?${params}`
   }
 
   function handleFacebookLogin() {
@@ -481,7 +453,7 @@ export function LoginForm({
       context: applicationContext || '',
       returnUrl,
     })
-    window.location.href = `/api/auth/oauth/facebook?${params}`
+    window.location.href = `${apiBase}/auth/oauth/facebook?${params}`
   }
 
   const wrapperClassName = ['payload-auth-login-form', className].filter(Boolean).join(' ')
@@ -575,6 +547,7 @@ export function LoginForm({
               {copy.firstNameLabel}
             </label>
             <input
+              aria-label={copy.firstNameLabel}
               className="payload-auth-input"
               data-testid="onboarding-first-name"
               disabled={isLoading}
@@ -591,6 +564,7 @@ export function LoginForm({
               {copy.lastNameLabel}
             </label>
             <input
+              aria-label={copy.lastNameLabel}
               className="payload-auth-input"
               data-testid="onboarding-last-name"
               disabled={isLoading}
@@ -672,6 +646,7 @@ export function LoginForm({
               {copy.emailLabel}
             </label>
             <input
+              aria-label={copy.emailLabel}
               autoComplete="email webauthn"
               className="payload-auth-input"
               data-testid="login-email"
