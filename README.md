@@ -14,6 +14,14 @@ and access control behave exactly as documented by Payload.
 pnpm add @trieb.work/payload-auth-pwless
 ```
 
+**Requires Payload 3.60.0 or newer** (`payload`, `@payloadcms/ui`,
+`@payloadcms/next` and `@payloadcms/translations`, all on the same version).
+Native sessions need the session helpers from `payload/shared`, and the admin
+notices that replace the forgot-password and create-first-user views need
+`admin.components.views.<key>` overrides of built-in views, which
+`@payloadcms/next` only honours from 3.60.0. On an older Payload the plugin is
+not supported, and the package manager warns about the peer range.
+
 ---
 
 ## Features
@@ -903,7 +911,7 @@ v0.3.0 is a **breaking release**. This table compares against the published
 | 0.2.0 had no role matching at all (no `access` option).                                                                                                                                                                                                                                                                    | **New:** `access.allowedRoles` / `access.roleFields` match roles, populated role documents are read through `access.roleDocumentKeys` (default `['slug', 'id']`, the id always included). Apps whose roles collection stores the name elsewhere must list the field.                                       |
 | English-only emails and admin UI strings; fire-and-forget mail send.                                                                                                                                                                                                                                                       | German + English emails (`email.messages` / `email.translate` to reword or add languages) and admin UI through Payload's i18n (merged into the languages your app configured); mail is awaited so serverless runtimes cannot drop it.                                                                      |
 | Exports `signAccessToken`, `verifyAccessToken`, `generateDeviceFingerprint`, `createSession`, `invalidate*Session*`, `cleanupExpiredSessions`, `buildSessionsCollection`, `buildAuthCookieHeader`, `buildClearCookieHeader`, `generateSecureToken`, `buildDefaultMagicLinkEmail`, `AUTH_STRATEGY_NAME`, `DEFAULT_SESSION*` | Removed. Use `issuePayloadSession` / `revokePayloadSession` / `revokeAllPayloadSessions` and `buildMagicLinkEmail`. New helpers: `cleanupExpiredAuthRecords`, `evaluateAccess`, `generateUnusablePassword` and friends.                                                                                    |
-| `@simplewebauthn/*` and `jose` dependencies only.                                                                                                                                                                                                                                                                          | New **peer** dependency `@payloadcms/translations` (installed with Payload). No new runtime dependencies.                                                                                                                                                                                                  |
+| `@simplewebauthn/*` and `jose` dependencies only.                                                                                                                                                                                                                                                                          | New **peer** dependencies `@payloadcms/translations` and `@payloadcms/next` (both installed with Payload), and the supported Payload range is now `^3.60.0` (was `^3.0.0`). No new runtime dependencies.                                                                                                   |
 
 ### Password login
 
@@ -936,6 +944,16 @@ On an empty database Payload still redirects the admin panel to
 `/admin/create-first-user`; that page now explains how to bootstrap instead of
 showing a form whose submit would answer `403`. With `adminUI.enabled: false`
 the plugin does not touch the admin UI at all.
+
+**Known limitations of that clean-up.** Two pieces of Payload's password UI are
+not replaced and can still be reached while password login is off; both lead
+nowhere, and the `403` guard keeps them harmless:
+
+- the `/admin/reset/:token` page. Without a forgot-password email nobody has a
+  token, so the page is practically unreachable;
+- the "Change password" button on a user's account and edit view. Payload shows
+  it whenever the local strategy is registered; a password set that way cannot
+  be used to sign in (`403`).
 
 ### Also
 

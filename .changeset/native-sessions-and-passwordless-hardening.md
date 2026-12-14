@@ -37,8 +37,14 @@ published 0.2.0 only.
 - A configured `rpID` wins over the request host.
 - Removed exports: `createSession`, `invalidateSession`, `signAccessToken`,
   `verifyAccessToken`, `buildAuthCookieHeader`, `AUTH_STRATEGY_NAME`, … — see
-  the README for the replacements. `@payloadcms/translations` is a peer
-  dependency.
+  the README for the replacements.
+- **Minimum Payload version is 3.60.0.** The peer ranges of `payload` and
+  `@payloadcms/ui` rise from `^3.0.0` to `^3.60.0`, and
+  `@payloadcms/translations` and `@payloadcms/next` are new peer dependencies
+  (`^3.60.0`; both ship with every Payload admin panel). Native sessions need
+  the helpers from `payload/shared`, and the notices that replace the
+  forgot-password and create-first-user views rely on `views.<key>` overrides of
+  built-in views, which `@payloadcms/next` ignores before 3.60.0.
 
 ## Security
 
