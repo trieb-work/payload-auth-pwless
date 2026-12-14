@@ -35,6 +35,7 @@ function harness(): Harness {
 function run(
   h: Harness,
   args: {
+    data?: Record<string, unknown>
     doc?: Record<string, unknown>
     operation?: 'create' | 'update'
     previousDoc?: Record<string, unknown>
@@ -43,9 +44,13 @@ function run(
 ) {
   const hook = createRevokeSessionsOnAccessChangeHook(options(access))
 
+  const doc = args.doc ?? { id: 'user-1', email: 'member@example.com', role: 'admin' }
+
   return hook({
     collection: { slug: 'users' } as never,
-    doc: (args.doc ?? { id: 'user-1', email: 'member@example.com', role: 'admin' }) as never,
+    // The incoming patch; by default the same fields as the saved document.
+    data: (args.data ?? doc) as never,
+    doc: doc as never,
     operation: args.operation ?? 'update',
     previousDoc: (args.previousDoc ?? {
       id: 'user-1',
@@ -55,6 +60,33 @@ function run(
     req: h.req,
   } as never)
 }
+
+describe('patch-based comparison', () => {
+  it('ignores tracked fields that are not part of the incoming patch', async () => {
+    const h = harness()
+
+    // `doc` lost `role` (select / read access); the patch only renames the user.
+    await run(h, {
+      data: { name: 'Renamed' },
+      doc: { id: 'user-1', name: 'Renamed' },
+      previousDoc: { id: 'user-1', email: 'member@example.com', role: 'admin' },
+    })
+
+    expect(h.store.users[0].sessions).toHaveLength(1)
+  })
+
+  it('revokes when the patch changes a tracked field', async () => {
+    const h = harness()
+
+    await run(h, {
+      data: { role: 'editor' },
+      doc: { id: 'user-1' },
+      previousDoc: { id: 'user-1', email: 'member@example.com', role: 'admin' },
+    })
+
+    expect(h.store.users[0].sessions).toEqual([])
+  })
+})
 
 describe('access.revokeSessionsOnFields', () => {
   it('also revokes when an extra field the isAllowed rule depends on changes', async () => {
@@ -173,17 +205,24 @@ describe('createRevokeSessionsOnAccessChangeHook', () => {
     expect(h.store.users[0].sessions).toHaveLength(1)
   })
 
-  it('does nothing on create or when there is no session to revoke', async () => {
+  it('does nothing on create', async () => {
     const h = harness()
 
     await run(h, {
       doc: { id: 'user-1', email: 'new@example.com', sessions: [{ id: 's' }] },
       operation: 'create',
     })
-    await run(h, { doc: { id: 'user-1', email: 'x@example.com', role: 'admin' } })
-    await run(h, { doc: { id: 'user-1', email: 'y@example.com', role: 'admin', sessions: [] } })
 
     expect(h.store.users[0].sessions).toHaveLength(1)
+  })
+
+  it('revokes even when the updated doc does not expose `sessions` (change made by another user)', async () => {
+    const h = harness()
+
+    // Payload strips `sessions` from the doc unless the acting user is the owner.
+    await run(h, { doc: { id: 'user-1', email: 'member@example.com', role: 'viewer' } })
+
+    expect(h.store.users[0].sessions).toEqual([])
   })
 
   it('can be switched off', async () => {

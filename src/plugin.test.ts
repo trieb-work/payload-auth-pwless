@@ -263,6 +263,50 @@ describe('authPlugin config transformation', () => {
     })
   })
 
+  describe('dead password UI while passwordLogin is off', () => {
+    type View = { Component: { clientProps?: { variant?: string }; path: string }; path: string }
+
+    function viewsOf(config: Config) {
+      return (config.admin?.components as { views?: Record<string, View> } | undefined)?.views
+    }
+
+    it('hides the password form and replaces the forgot and create-first-user views', () => {
+      const config = apply()
+      const components = config.admin?.components as { beforeLogin: { path: string }[] }
+
+      expect(components.beforeLogin.map((entry) => entry.path)).toContain(
+        '@trieb.work/payload-auth-pwless/client#PasswordLoginDisabled',
+      )
+      expect(viewsOf(config)?.forgot.Component.clientProps?.variant).toBe('forgot')
+      expect(viewsOf(config)?.createFirstUser.Component.clientProps?.variant).toBe(
+        'createFirstUser',
+      )
+      expect(viewsOf(config)?.createFirstUser.Component.path).toContain('PasswordLoginDisabledView')
+    })
+
+    it('leaves the password UI of Payload alone when passwordLogin is enabled', () => {
+      const config = apply({ passwordLogin: { enabled: true } })
+      const components = config.admin?.components as { beforeLogin: { path: string }[] }
+
+      expect(components.beforeLogin.map((entry) => entry.path).join()).not.toContain(
+        'PasswordLoginDisabled',
+      )
+      expect(viewsOf(config)?.forgot).toBeUndefined()
+      expect(viewsOf(config)?.createFirstUser).toBeUndefined()
+    })
+
+    it('does not override views the app configured itself', () => {
+      const own = { Component: '/own/Forgot', path: '/forgot' }
+      const config = authPlugin({ serverURL: 'https://example.com' })({
+        ...incomingConfig(),
+        admin: { components: { views: { forgot: own } } },
+      } as unknown as Config) as Config
+
+      expect(viewsOf(config)?.forgot).toEqual(own)
+      expect(viewsOf(config)?.createFirstUser).toBeDefined()
+    })
+  })
+
   it('does not inject admin components when adminUI is disabled', () => {
     const components = apply({ adminUI: { enabled: false } }).admin?.components as
       { afterLogin?: unknown[]; beforeLogin?: unknown[] } | undefined

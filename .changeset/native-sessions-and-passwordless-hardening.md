@@ -24,7 +24,10 @@ published 0.2.0 only.
   registration are rejected with `403` by default, which is what 0.2.0's
   `disableLocalStrategy: true` did; `passwordLogin: { enabled: true }` opts in.
   An app that sets `auth.disableLocalStrategy` itself now fails at startup
-  instead of being overridden.
+  instead of being overridden. While password login is off, the admin login view
+  hides Payload's password form and the forgot-password and create-first-user
+  views show a notice instead; create the first user with a seed script, a
+  migration or the Local API.
 - **No access rule means no login.** Configure `access.isAllowed`,
   `access.allowedRoles` or `access.allowedDomains`, or opt in to
   `access.allowAllExistingUsers: true`.
@@ -34,8 +37,14 @@ published 0.2.0 only.
 - A configured `rpID` wins over the request host.
 - Removed exports: `createSession`, `invalidateSession`, `signAccessToken`,
   `verifyAccessToken`, `buildAuthCookieHeader`, `AUTH_STRATEGY_NAME`, … — see
-  the README for the replacements. `@payloadcms/translations` is a peer
-  dependency.
+  the README for the replacements.
+- **Minimum Payload version is 3.60.0.** The peer ranges of `payload` and
+  `@payloadcms/ui` rise from `^3.0.0` to `^3.60.0`, and
+  `@payloadcms/translations` and `@payloadcms/next` are new peer dependencies
+  (`^3.60.0`; both ship with every Payload admin panel). Native sessions need
+  the helpers from `payload/shared`, and the notices that replace the
+  forgot-password and create-first-user views rely on `views.<key>` overrides of
+  built-in views, which `@payloadcms/next` ignores before 3.60.0.
 
 ## Security
 
@@ -45,7 +54,9 @@ published 0.2.0 only.
   refresh endpoints. Payload's native `/api/users/refresh-token` — the one the
   admin panel's `autoRefresh` calls — re-checks the rules on every refresh and
   revokes the user's sessions on a denial. Roles, email, application context and
-  `access.revokeSessionsOnFields` clear the sessions when they change.
+  `access.revokeSessionsOnFields` clear the sessions when they change — whoever
+  makes the change, including another admin in the admin panel or a Local API
+  call with `overrideAccess: false`.
 - **Foreign credentials can no longer be attached to another account.** The
   `webauthn-credentials` collection denies the generic API; registration binds
   the credential to the session user and requires a recent authentication

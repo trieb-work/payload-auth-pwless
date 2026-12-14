@@ -312,6 +312,8 @@ function mergeI18n(config: Config): Config['i18n'] {
   } as unknown as Config['i18n']
 }
 
+type AdminViews = NonNullable<NonNullable<Config['admin']>['components']>['views']
+
 function injectAdminComponents(
   admin: Config['admin'],
   options: ResolvedAuthPluginOptions,
@@ -333,6 +335,31 @@ function injectAdminComponents(
       },
       path: '@trieb.work/payload-auth-pwless/client#AdminMagicLinkLogin',
     })
+  }
+
+  // Payload renders its email/password form, the "Forgot password?" link and the
+  // create-first-user page whenever the local strategy is registered. With
+  // password login off those only lead to `403`s, so remove them from the UI.
+  const views: Record<string, unknown> = { ...admin?.components?.views }
+
+  if (!options.passwordLogin.enabled) {
+    beforeLogin.push({ path: '@trieb.work/payload-auth-pwless/client#PasswordLoginDisabled' })
+
+    // An app that customised these views keeps its own.
+    for (const [key, variant] of [
+      ['forgot', 'forgot'],
+      ['createFirstUser', 'createFirstUser'],
+    ] as const) {
+      if (!views[key]) {
+        views[key] = {
+          Component: {
+            clientProps: { variant },
+            path: '@trieb.work/payload-auth-pwless/client#PasswordLoginDisabledView',
+          },
+          path: variant === 'forgot' ? '/forgot' : '/create-first-user',
+        }
+      }
+    }
   }
 
   if (options.enableWebAuthn || options.adminUI.oauthProviders.length > 0) {
@@ -368,6 +395,7 @@ function injectAdminComponents(
       afterLogin,
       beforeDashboard,
       beforeLogin,
+      views: views as AdminViews,
     },
   }
 }

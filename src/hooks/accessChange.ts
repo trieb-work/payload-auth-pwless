@@ -49,7 +49,8 @@ function isUnchanged(previous: unknown, next: unknown): boolean {
 
 /**
  * Clears a user's `sessions` array when their roles, email or application
- * context change.
+ * context change — whoever makes the change, and whether or not the updated
+ * document exposes `sessions` to the acting user.
  *
  * Every refresh re-checks the access rules (see `beforeOperation`), but a role
  * that is removed in the admin panel would otherwise leave that user with a
@@ -64,30 +65,36 @@ function isUnchanged(previous: unknown, next: unknown): boolean {
 export function createRevokeSessionsOnAccessChangeHook(
   options: ResolvedAuthPluginOptions,
 ): CollectionAfterChangeHook {
-  return async ({ doc, operation, previousDoc, req }) => {
+  return async ({ data, doc, operation, previousDoc, req }) => {
     if (!options.access.revokeSessionsOnAccessChange || operation !== 'update' || !previousDoc) {
       return doc
     }
 
+    // Compare the incoming patch (`data`) with `previousDoc`, not `doc`: the
+    // two documents are read with different filters. `previousDoc` is read with
+    // full access, while `doc` has been through `afterRead` for the caller, which
+    // drops hidden and read-restricted fields and anything outside `select`. A
+    // tracked field missing from `doc` would look "changed" and log the user out
+    // although nothing was written. A field that is not in the patch was not
+    // written, so it cannot have changed.
+    const incoming = (data ?? {}) as Record<string, unknown>
     const changed = trackedFields(options).some(
       (field) =>
-        !isUnchanged(
-          (previousDoc as Record<string, unknown>)[field],
-          (doc as Record<string, unknown>)[field],
-        ),
+        Object.prototype.hasOwnProperty.call(incoming, field) &&
+        !isUnchanged((previousDoc as Record<string, unknown>)[field], incoming[field]),
     )
 
     if (!changed) {
       return doc
     }
 
-    const sessions = (doc as { sessions?: unknown[] }).sessions
-
-    if (!Array.isArray(sessions) || sessions.length === 0) {
-      return doc
-    }
-
     try {
+      // Deliberately not conditional on `doc.sessions`: Payload's `sessions`
+      // field is only readable by the user it belongs to, so when another user
+      // (an admin, a REST client, a Local API call with `overrideAccess: false`)
+      // makes the change, the `doc` passed to this hook has no `sessions` at
+      // all. Clearing an already empty array is harmless.
+      //
       // Raw adapter write: clearing `sessions` must not re-enter the hook chain.
       await revokeAllPayloadSessions({
         payload: req.payload,

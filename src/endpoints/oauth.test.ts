@@ -507,6 +507,26 @@ describe('OAuth account creation hardening', () => {
       expect(store.users[0].socialAccounts).toEqual([])
     })
 
+    it('never leaves a link behind when issuing the session fails (locked account)', async () => {
+      const { response, store } = await runCallback({
+        options: optionsWithOAuth({
+          access: { allowedRoles: ['admin'] },
+          accountLockout: { blockPasswordlessLogins: true },
+          oauth: {
+            linkByEmail: true,
+            providers: { google: { clientId: 'client-id', clientSecret: 'client-secret' } },
+          },
+        }),
+        profile,
+        store: {} as never,
+        users: [{ ...existing, lockUntil: new Date(Date.now() + 60_000).toISOString() }],
+      })
+
+      expect(response.headers.get('Location')).toContain('error=oauth_failed')
+      expect(sessionCookie(response)).toBe(false)
+      expect(store.users[0].socialAccounts).toEqual([])
+    })
+
     it('never links an unverified provider email, even with linkByEmail', async () => {
       const { response, store } = await runCallback({
         options: optionsWithOAuth({

@@ -133,10 +133,11 @@
     "vitest": "4.1.5"
   },
   "peerDependencies": {
-    "@payloadcms/translations": "^3.0.0",
-    "@payloadcms/ui": "^3.0.0",
+    "@payloadcms/next": "^3.60.0",
+    "@payloadcms/translations": "^3.60.0",
+    "@payloadcms/ui": "^3.60.0",
     "next": "^15.0.0 || ^16.0.0",
-    "payload": "^3.0.0",
+    "payload": "^3.60.0",
     "react": "^19.0.0"
   },
   "packageManager": "pnpm@10.7.1",

@@ -525,9 +525,19 @@ export function createOAuthEndpoints(options: ResolvedAuthPluginOptions): Endpoi
             }
           }
 
-          // Only now, with the login accepted by the access rules and `allowUser`,
-          // is the provider identity attached to the existing account. A denied
-          // login must not leave a persistent link behind.
+          const session = await issuePayloadSession({
+            loginMethod: 'oauth',
+            payload,
+            req,
+            respectLockout: options.accountLockout.blockPasswordlessLogins,
+            userId: String(user.id),
+            usersSlug: options.usersSlug,
+          })
+
+          // Only now, with the login accepted by the access rules and `allowUser`
+          // *and* the session issued, is the provider identity attached to the
+          // existing account. A denied or failed login (a locked account, a
+          // throwing `beforeLogin` hook) must not leave a persistent link behind.
           if (linkIdentity) {
             const existingAccounts = (user.socialAccounts as Array<Record<string, unknown>>) || []
 
@@ -547,15 +557,6 @@ export function createOAuthEndpoints(options: ResolvedAuthPluginOptions): Endpoi
               'Social account linked to existing user',
             )
           }
-
-          const session = await issuePayloadSession({
-            loginMethod: 'oauth',
-            payload,
-            req,
-            respectLockout: options.accountLockout.blockPasswordlessLogins,
-            userId: String(user.id),
-            usersSlug: options.usersSlug,
-          })
 
           const refreshedUser = await asLoosePayload(payload).findByID({
             id: String(user.id),
