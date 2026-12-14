@@ -51,6 +51,7 @@ describe('resolveOptions', () => {
       isAllowed: undefined,
       resolveRoles: undefined,
       revokeSessionsOnAccessChange: true,
+      roleDocumentKeys: ['slug', 'id'],
       roleFields: ['role'],
     })
     // No access rule configured means deny — the operator has to opt in.
@@ -87,6 +88,22 @@ describe('resolveOptions', () => {
     expect(resolveOptions({ access: { roleField: 'accessLevel' } }).access.roleFields).toEqual([
       'accessLevel',
     ])
+  })
+
+  it('reads the relationship role keys an app configured, not a guessed list', () => {
+    // The default is deliberately short: only the documented `slug` plus the
+    // document id.
+    expect(resolveOptions({ serverURL: 'https://example.com' }).access.roleDocumentKeys).toEqual([
+      'slug',
+      'id',
+    ])
+
+    expect(
+      resolveOptions({
+        access: { roleDocumentKeys: ['name'] },
+        serverURL: 'https://example.com',
+      }).access.roleDocumentKeys,
+    ).toEqual(['name'])
   })
 
   it('normalises allowed origins so a trailing slash cannot defeat the allowlist', () => {

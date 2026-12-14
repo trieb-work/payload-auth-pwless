@@ -406,7 +406,7 @@ describe('access rules against a real Payload + MongoDB', () => {
     serverURL: 'http://localhost:3000',
   })
 
-  it('logs in a user whose role lives in a relationship (Sparrer style)', async () => {
+  it('logs in a user whose role lives in a relationship', async () => {
     resetSentEmails()
 
     const role = await payload.create({

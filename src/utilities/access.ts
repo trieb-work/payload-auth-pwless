@@ -3,11 +3,12 @@ import type { Payload, PayloadRequest } from 'payload'
 import type { AccessMethod, ResolvedAuthPluginOptions } from '../types'
 
 /**
- * Fields read from a *populated* relationship document to derive a role name.
- * `id` is always included, so `allowedRoles` may list either the role name
- * (`'admin'`) or the role document id.
+ * Default keys read from a *populated* relationship document to derive a role
+ * name. `id` is always included on top of the configured keys, so
+ * `allowedRoles` may list either the role name (`'admin'`) or the role document
+ * id.
  */
-export const DEFAULT_ROLE_DOCUMENT_KEYS = ['slug', 'name', 'role', 'value', 'title']
+export const DEFAULT_ROLE_DOCUMENT_KEYS = ['slug', 'id']
 
 /**
  * The result of an access decision. `allowed: false` is never surfaced to the
@@ -43,12 +44,16 @@ export function hasAccessRule(access: ResolvedAuthPluginOptions['access']): bool
  * Handles the three shapes real Payload apps use:
  * - plain string role values (`'admin'`)
  * - numeric ids (`42`) — e.g. relationship ids with `customIDType: 'number'`
- * - populated relationship documents, e.g. a Sparrer `roles` doc
- *   (`{ id, name, slug }`) — every candidate name *and* the id is returned
+ * - populated relationship documents, e.g. a `users.roles` → `roles`
+ *   relationship (`{ id, slug }`) — every configured
+ *   `access.roleDocumentKeys` value *and* the id is returned
  *
  * @internal exported for tests
  */
-export function normalizeRoleEntry(entry: unknown): string[] {
+export function normalizeRoleEntry(
+  entry: unknown,
+  documentKeys: string[] = DEFAULT_ROLE_DOCUMENT_KEYS,
+): string[] {
   if (typeof entry === 'string') {
     const value = entry.trim()
     return value.length > 0 ? [value] : []
@@ -61,8 +66,12 @@ export function normalizeRoleEntry(entry: unknown): string[] {
   if (entry && typeof entry === 'object') {
     const doc = entry as Record<string, unknown>
     const values: string[] = []
+    // The configured keys first, then `id`, which is always matchable. The order
+    // is part of the contract: it is the order the resolved roles are reported
+    // in, so it must not drift.
+    const keys = documentKeys.includes('id') ? [...documentKeys] : [...documentKeys, 'id']
 
-    for (const key of [...DEFAULT_ROLE_DOCUMENT_KEYS, 'id']) {
+    for (const key of keys) {
       const value = doc[key]
 
       if (typeof value === 'string' && value.trim().length > 0) {
@@ -84,11 +93,14 @@ export function normalizeRoleEntry(entry: unknown): string[] {
  * Supports a single `select` field, a `hasMany` select (array), a plain text
  * field, relationship ids and populated relationship documents. Multiple
  * fields can be read at once (`roleFields`), which covers apps that migrated
- * from a `role` select to a `roles` relationship.
+ * from a `role` select to a `roles` relationship. Which keys of a populated
+ * relationship document count as the role name is configurable through
+ * `access.roleDocumentKeys`.
  */
 export function extractUserRoles(
   user: null | Record<string, unknown> | undefined,
   roleFields: string | string[],
+  documentKeys: string[] = DEFAULT_ROLE_DOCUMENT_KEYS,
 ): string[] {
   if (!user) {
     return []
@@ -102,7 +114,7 @@ export function extractUserRoles(
     const entries = Array.isArray(value) ? value : [value]
 
     for (const entry of entries) {
-      roles.push(...normalizeRoleEntry(entry))
+      roles.push(...normalizeRoleEntry(entry, documentKeys))
     }
   }
 
@@ -124,10 +136,10 @@ export async function resolveUserRoles(args: {
   user: Record<string, unknown>
 }): Promise<string[]> {
   const { email, method, options, payload, req, user } = args
-  const { resolveRoles, roleFields } = options.access
+  const { resolveRoles, roleDocumentKeys, roleFields } = options.access
 
   if (!resolveRoles) {
-    return extractUserRoles(user, roleFields)
+    return extractUserRoles(user, roleFields, roleDocumentKeys)
   }
 
   try {

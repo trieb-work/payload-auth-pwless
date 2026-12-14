@@ -75,7 +75,7 @@ describe('extractUserRoles', () => {
     expect(extractUserRoles({ roles: ['66f0', 42] }, 'roles')).toEqual(['66f0', '42'])
   })
 
-  it('reads populated relationship documents by name and id', () => {
+  it('reads populated relationship documents by their default keys and id', () => {
     const user = {
       roles: [
         { id: 'role-1', name: 'Administrator', slug: 'admin' },
@@ -83,22 +83,30 @@ describe('extractUserRoles', () => {
       ],
     }
 
-    // Both the document's name/slug and its id are matchable, so an allowlist
-    // can list either the role name or the role id.
-    expect(extractUserRoles(user, 'roles')).toEqual([
+    // `roleDocumentKeys` defaults to ['slug', 'id'], and the id is always
+    // matchable on top of it, so an allowlist can list either the role's slug or
+    // the role document id.
+    expect(extractUserRoles(user, 'roles')).toEqual(['admin', 'role-1', 'editor', 'role-2'])
+  })
+
+  it('reads the relationship keys an app configured', () => {
+    const user = { roles: [{ id: 'role-1', name: 'Administrator', slug: 'admin' }] }
+
+    // An app whose roles collection stores the name in `name` opts in, instead
+    // of the plugin guessing a list of plausible field names.
+    expect(extractUserRoles(user, 'roles', ['name'])).toEqual(['Administrator', 'role-1'])
+    expect(extractUserRoles(user, 'roles', ['slug', 'name'])).toEqual([
       'admin',
       'Administrator',
       'role-1',
-      'editor',
-      'Editor',
-      'role-2',
     ])
   })
 
   it('normalises single role entries', () => {
     expect(normalizeRoleEntry(' admin ')).toEqual(['admin'])
     expect(normalizeRoleEntry(7)).toEqual(['7'])
-    expect(normalizeRoleEntry({ id: 9, title: 'Owner' })).toEqual(['Owner', '9'])
+    expect(normalizeRoleEntry({ id: 9, title: 'Owner' })).toEqual(['9'])
+    expect(normalizeRoleEntry({ id: 9, title: 'Owner' }, ['title'])).toEqual(['Owner', '9'])
     expect(normalizeRoleEntry(null)).toEqual([])
   })
 })
@@ -131,6 +139,25 @@ describe('domain allowlist', () => {
 })
 
 describe('resolveUserRoles', () => {
+  it('honours access.roleDocumentKeys through the resolved options', async () => {
+    const opts = options({
+      allowedRoles: ['Administrator'],
+      roleDocumentKeys: ['name'],
+      roleFields: ['roles'],
+    })
+
+    const roles = await resolveUserRoles({
+      email: 'a@example.com',
+      method: 'passkey-login',
+      options: opts,
+      payload,
+      req,
+      user: { id: 'u1', roles: [{ id: 'role-1', name: 'Administrator', slug: 'admin' }] },
+    })
+
+    expect(roles).toEqual(['Administrator', 'role-1'])
+  })
+
   it('uses the configured resolver when present', async () => {
     const resolveRoles = vi.fn().mockResolvedValue(['admin'])
     const opts = options({ resolveRoles })

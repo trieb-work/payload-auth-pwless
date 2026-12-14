@@ -1,7 +1,5 @@
+import type { I18nOptions } from '@payloadcms/translations'
 import type { CollectionConfig, Config, Plugin } from 'payload'
-
-import { de } from '@payloadcms/translations/languages/de'
-import { en } from '@payloadcms/translations/languages/en'
 
 import type { PayloadAuthPluginConfig, ResolvedAuthPluginOptions } from './types'
 
@@ -20,9 +18,10 @@ import { buildUserFields } from './fields/userFields'
 import { createRevokeSessionsOnAccessChangeHook } from './hooks/accessChange'
 import { createBeforeLoginAccessGuard } from './hooks/accessGuard'
 import { createTrackLastLoginHook } from './hooks/afterLogin'
-import { pluginTranslations } from './i18n/translations'
+import { pluginTranslationsFor } from './i18n/translations'
 import { resolveOptions } from './types'
 import { hasAccessRule } from './utilities/access'
+import { findSpoofableClientIpHeaders } from './utilities/getClientIp'
 import { ensureTtlIndexes } from './utilities/ttlIndexes'
 import { findRpIDOriginMismatches } from './utilities/webauthnRP'
 
@@ -43,7 +42,8 @@ import { findRpIDOriginMismatches } from './utilities/webauthnRP'
  *    magic-link-tokens, auth-rate-limits)
  * 2. Extending the users collection with auth fields, hooks and sessions
  * 3. Registering API endpoints for all auth flows
- * 4. Injecting admin UI components and de/en translations
+ * 4. Injecting admin UI components and the plugin's German/English translations
+ *    into the languages the app already supports
  * 5. Creating MongoDB TTL indexes for the short-lived collections
  */
 export const authPlugin = (pluginOptions: PayloadAuthPluginConfig = {}): Plugin => {
@@ -104,7 +104,7 @@ export const authPlugin = (pluginOptions: PayloadAuthPluginConfig = {}): Plugin 
       ...(options.enableAgentLogin ? [createAgentLoginEndpoint(options)] : []),
     ]
 
-    // --- 4. i18n (German + English) and admin UI components ---
+    // --- 4. i18n (merged into the app's supported languages) and admin UI ---
     config.i18n = mergeI18n(config)
 
     if (options.adminUI.enabled) {
@@ -153,13 +153,27 @@ export const authPlugin = (pluginOptions: PayloadAuthPluginConfig = {}): Plugin 
         payload.logger.error(`SECURITY: WebAuthn rpID/origin mismatch. ${problem}`)
       }
 
-      if (options.rateLimit.clientIpHeaders.includes('x-forwarded-for')) {
-        payload.logger.warn(
-          'payload-auth-pwless: rate limiting trusts the x-forwarded-for header. This is only ' +
-            'safe behind a proxy that overwrites it (nginx proxy_add_x_forwarded_for, Vercel, ' +
-            '...). Set rateLimit.clientIpHeaders explicitly for any other topology, or to [] to ' +
-            'trust no header at all.',
-        )
+      if (options.rateLimit.enabled) {
+        const spoofable = findSpoofableClientIpHeaders(options.rateLimit.clientIpHeaders)
+
+        if (spoofable.length > 0) {
+          // Warns for *every* topology that trusts a header nothing in this
+          // environment is known to overwrite — not only for the generic
+          // `x-forwarded-for` default. Vercel's `x-vercel-forwarded-for` is the
+          // one exception, because Vercel's edge replaces it on every request.
+          const list = spoofable.map((header) => `"${header}"`).join(', ')
+
+          payload.logger.warn(
+            `payload-auth-pwless: rate limiting trusts the forwarded header(s) ${list}. ` +
+              'A forwarded header is only trustworthy when the component directly in front of ' +
+              'your app overwrites it on every request (nginx `proxy_add_x_forwarded_for`, ' +
+              'Cloudflare, a load balancer, or Vercel, which replaces ' +
+              '`x-vercel-forwarded-for` — that single header is auto-detected and therefore not ' +
+              'warned about). Anywhere else a client can send the header itself and get a fresh ' +
+              'rate limit bucket per request. Set `rateLimit.clientIpHeaders` to the header your ' +
+              'edge overwrites, or to `[]` to trust no header at all.',
+          )
+        }
       }
 
       await ensureTtlIndexes(payload, [
@@ -186,36 +200,82 @@ export const authPlugin = (pluginOptions: PayloadAuthPluginConfig = {}): Plugin 
 }
 
 /**
+ * The language Payload itself falls back to when an app configures no `i18n`
+ * at all (`sanitizeConfig` defaults to `{ supportedLanguages: { en } }`).
+ */
+const PAYLOAD_DEFAULT_LANGUAGE = 'en'
+
+/**
+ * Shape of the i18n options this function reads and returns. Typed against
+ * Payload's own `I18nOptions`, because the merged value is handed back as
+ * `config.i18n`.
+ */
+type PluginI18nOptions = {
+  supportedLanguages?: Record<string, unknown>
+  translations?: Record<string, Record<string, unknown>>
+} & Pick<I18nOptions, 'fallbackLanguage'>
+
+/**
+ * Deep merge used for the plugin's i18n copy: the app's strings are merged on
+ * top of the plugin's, key by key, so overriding `magicLink.submit` keeps every
+ * other plugin string intact (Payload itself only merges per language, never
+ * per key).
+ */
+function mergeTranslations(
+  base: Record<string, unknown>,
+  override: Record<string, unknown>,
+): Record<string, unknown> {
+  const merged: Record<string, unknown> = { ...base }
+
+  for (const [key, value] of Object.entries(override)) {
+    const previous = merged[key]
+
+    merged[key] =
+      isPlainObject(previous) && isPlainObject(value) ? mergeTranslations(previous, value) : value
+  }
+
+  return merged
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+/**
  * Registers the plugin's translations inside Payload's i18n configuration so
  * the admin UI follows the panel's language switcher, and the consuming app can
  * override every string through its own `i18n.translations`.
  *
- * `supportedLanguages` values must be real Payload language objects
- * (`{ dateFNSKey, translations }`), not language codes — that is what
- * `initI18n` reads. The app's own `supportedLanguages` entries win, so an app
- * can still drop German.
+ * **The plugin never adds a language.** `supportedLanguages` is passed through
+ * untouched, so an app that configured German, English, French — or nothing at
+ * all — keeps exactly the language list it chose; the plugin does not smuggle
+ * `de`/`en` into it. Only languages the app already supports receive plugin
+ * copy: the German copy for `de`, and the English copy for every other
+ * language, so plugin strings fall back to English instead of rendering raw
+ * translation keys.
+ *
+ * The app's own strings always win, key by key.
  */
 function mergeI18n(config: Config): Config['i18n'] {
-  const existing = config.i18n as
-    | {
-        fallbackLanguage?: string
-        supportedLanguages?: Record<string, unknown>
-        translations?: Record<string, Record<string, unknown>>
-      }
-    | undefined
+  const existing = config.i18n as PluginI18nOptions | undefined
+
+  const appLanguages = Object.keys(existing?.supportedLanguages ?? {})
+  const languages = appLanguages.length > 0 ? appLanguages : [PAYLOAD_DEFAULT_LANGUAGE]
+
+  const translations: Record<string, Record<string, unknown>> = {
+    ...(existing?.translations ?? {}),
+  }
+
+  for (const language of languages) {
+    translations[language] = mergeTranslations(
+      { ...pluginTranslationsFor(language) },
+      translations[language] ?? {},
+    )
+  }
 
   return {
     ...(existing ?? {}),
-    supportedLanguages: {
-      de,
-      en,
-      ...(existing?.supportedLanguages ?? {}),
-    },
-    translations: {
-      ...(existing?.translations ?? {}),
-      de: { ...(existing?.translations?.de ?? {}), ...pluginTranslations.de },
-      en: { ...(existing?.translations?.en ?? {}), ...pluginTranslations.en },
-    },
+    translations,
   } as unknown as Config['i18n']
 }
 

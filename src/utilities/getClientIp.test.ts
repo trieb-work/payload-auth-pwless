@@ -2,7 +2,7 @@ import type { PayloadRequest } from 'payload'
 
 import { describe, expect, it } from 'vitest'
 
-import { getClientIp } from './getClientIp'
+import { findSpoofableClientIpHeaders, getClientIp } from './getClientIp'
 
 function mockRequest(headers: Record<string, string> = {}): PayloadRequest {
   const headersObj = new Headers(headers)
@@ -56,5 +56,33 @@ describe('getClientIp', () => {
   it('should handle IPv6 addresses', () => {
     const req = mockRequest({ 'x-forwarded-for': '2001:db8::1' })
     expect(getClientIp(req)).toBe('2001:db8::1')
+  })
+})
+
+describe('findSpoofableClientIpHeaders', () => {
+  it('reports every header nothing in this environment is known to overwrite', () => {
+    expect(findSpoofableClientIpHeaders(['x-forwarded-for'], {})).toEqual(['x-forwarded-for'])
+    expect(
+      findSpoofableClientIpHeaders(['cf-connecting-ip', 'x-real-ip', 'x-forwarded-for'], {}),
+    ).toEqual(['cf-connecting-ip', 'x-real-ip', 'x-forwarded-for'])
+  })
+
+  it('reports the Vercel header too, unless the runtime actually is Vercel', () => {
+    // A client can send `x-vercel-forwarded-for` to any host that is not Vercel.
+    expect(findSpoofableClientIpHeaders(['x-vercel-forwarded-for'], {})).toEqual([
+      'x-vercel-forwarded-for',
+    ])
+    expect(findSpoofableClientIpHeaders(['x-vercel-forwarded-for'], { VERCEL: '1' })).toEqual([])
+  })
+
+  it('stays quiet when no header is trusted at all', () => {
+    expect(findSpoofableClientIpHeaders([], {})).toEqual([])
+    expect(findSpoofableClientIpHeaders([], { VERCEL: '1' })).toEqual([])
+  })
+
+  it('normalises casing and ignores blank entries', () => {
+    expect(findSpoofableClientIpHeaders(['  X-Forwarded-For ', ''], {})).toEqual([
+      'x-forwarded-for',
+    ])
   })
 })

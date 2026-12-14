@@ -42,8 +42,8 @@ function hostnameOf(origin: string): null | string {
  *
  * The **configured** `rpID` always wins. WebAuthn requires the rpID to be the
  * origin's host or a registrable suffix of it, and real deployments serve one
- * credential set from several hosts (`https://sparrer-immobilien.de` *and*
- * `https://www.sparrer-immobilien.de`). Deriving the rpID from the request host
+ * credential set from several hosts (`https://example.com` *and*
+ * `https://www.example.com`). Deriving the rpID from the request host
  * would silently break every migrated passkey on `www.` when the old rpID was
  * the apex domain — the failure mode this function now prevents.
  *

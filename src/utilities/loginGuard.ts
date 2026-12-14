@@ -24,8 +24,8 @@ export interface LoginUserLookup {
  * `beforeChange` normalization applied by the plugin's email field.
  *
  * `depth: 1` is deliberate: it populates relationship fields such as a
- * Sparrer-style `roles` → `roles` relationship, so the access rules can match
- * the role documents instead of raw ids.
+ * `users.roles` → `roles` relationship, so the access rules can match the role
+ * documents instead of raw ids.
  */
 export async function findUserByEmail(args: {
   email: string
@@ -203,25 +203,45 @@ export async function isLoginAllowedForUser(args: {
 }
 
 /**
- * Resolves the language an email should be written in: an explicit branding
- * locale wins, then the request language, then English.
+ * Reduces an `Accept-Language`-style value to a BCP-47 tag, or `null` when it
+ * carries no language at all (`'*'`, an empty header, a q-value only).
  */
-export function resolveRequestLanguage(req: PayloadRequest, explicit?: null | string): 'de' | 'en' {
-  if (explicit === 'de' || explicit === 'en') {
-    return explicit
+function normalizeLanguageTag(value: null | string | undefined): null | string {
+  if (typeof value !== 'string') {
+    return null
   }
 
-  const payloadLanguage = (req as { i18n?: { language?: string } }).i18n?.language
+  const match = /^[a-z]{2,3}(?:-[a-z0-9]{2,8})*$/i.exec(value.split(';')[0].trim())
+
+  return match ? match[0].toLowerCase() : null
+}
+
+/**
+ * Resolves the language an email should be written in, as a BCP-47 tag: an
+ * explicit branding locale wins, then the request language, then the primary
+ * tag of `Accept-Language`, then English.
+ *
+ * The tag is deliberately *not* clamped to the languages the plugin ships copy
+ * for. The built-in texts are German for `de*` and English for everything else,
+ * and `email.messages` / `email.translate` let an app add copy for any language
+ * it serves without forking the templates.
+ */
+export function resolveRequestLanguage(req: PayloadRequest, explicit?: null | string): string {
+  const explicitTag = normalizeLanguageTag(explicit)
+
+  if (explicitTag) {
+    return explicitTag
+  }
+
+  const payloadLanguage = normalizeLanguageTag(
+    (req as { i18n?: { language?: string } }).i18n?.language,
+  )
 
   if (payloadLanguage) {
-    return payloadLanguage.toLowerCase().startsWith('de') ? 'de' : 'en'
+    return payloadLanguage
   }
 
-  const acceptLanguage = req.headers?.get?.('accept-language')
+  const acceptLanguage = normalizeLanguageTag(req.headers?.get?.('accept-language')?.split(',')[0])
 
-  if (acceptLanguage?.toLowerCase().startsWith('de')) {
-    return 'de'
-  }
-
-  return 'en'
+  return acceptLanguage ?? 'en'
 }

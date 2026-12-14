@@ -58,6 +58,10 @@ export type {
   AgentLoginConfig,
   ApplicationContextConfig,
   EmailBrandingConfig,
+  EmailMessageKey,
+  EmailMessageOverrides,
+  EmailMessageTranslateArgs,
+  EmailTemplateName,
   MagicLinkAllowUserArgs,
   MagicLinkConfig,
   MagicLinkEmailArgs,
@@ -76,12 +80,15 @@ export type {
   WebAuthnConfig,
 } from './types'
 export {
+  DEFAULT_ROLE_DOCUMENT_KEYS,
   evaluateAccess,
   extractUserRoles,
   hasAccessRule,
   isEmailDomainAllowed,
   resolveUserRoles,
 } from './utilities/access'
+export { cleanupExpiredAuthRecords } from './utilities/cleanupAuthRecords'
+export type { EmailCopy, EmailTexts } from './utilities/emailMessages'
 export { magicLinkCopy, passkeyAddedCopy } from './utilities/emailMessages'
 export {
   buildMagicLinkEmail,
@@ -90,7 +97,12 @@ export {
   resolveEmailConfig,
   resolveEmailFrom,
 } from './utilities/emailTemplates'
-export { getClientIdentifier, getClientIp } from './utilities/getClientIp'
+export {
+  findSpoofableClientIpHeaders,
+  getClientIdentifier,
+  getClientIp,
+} from './utilities/getClientIp'
+export { resolveRequestLanguage } from './utilities/loginGuard'
 export { magicLinkTokenLifetime } from './utilities/magicLinkTokens'
 export {
   issuePayloadSession,

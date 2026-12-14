@@ -118,6 +118,108 @@ describe('buildMagicLinkEmail', () => {
   })
 })
 
+describe('email text overrides', () => {
+  it('replaces single texts per language and keeps the rest', async () => {
+    const options = resolveOptions({
+      email: {
+        messages: { de: { note: 'Eigener Hinweis.', subject: 'Eigener Betreff' } },
+      },
+      rpName: 'Example GmbH',
+      serverURL: 'https://example.com',
+    })
+
+    const email = await buildMagicLinkEmail(options, {
+      email: 'a@example.com',
+      language: 'de',
+      url: 'https://example.com/x',
+    })
+
+    expect(email.subject).toBe('Eigener Betreff')
+    expect(email.text).toContain('Eigener Hinweis.')
+    // Untouched keys keep the built-in German copy.
+    expect(email.html).toContain('Jetzt anmelden')
+  })
+
+  it('adds a language the plugin does not ship, elsewhere falling back to English', async () => {
+    const options = resolveOptions({
+      email: { messages: { fr: { subject: 'Votre lien de connexion' } } },
+      rpName: 'Example GmbH',
+      serverURL: 'https://example.com',
+    })
+
+    const email = await buildMagicLinkEmail(options, {
+      email: 'a@example.com',
+      language: 'fr',
+      url: 'https://example.com/x',
+    })
+
+    expect(email.subject).toBe('Votre lien de connexion')
+    // The built-in English copy is the fallback for the keys the app did not
+    // translate, so an added language never renders raw keys or empty text.
+    expect(email.html).toContain('Sign in now')
+    expect(email.html).toContain('lang="fr"')
+  })
+
+  it('lets a region-specific entry win over the language entry', async () => {
+    const options = resolveOptions({
+      email: { messages: { de: { title: 'Anmeldung' }, 'de-AT': { title: 'Anmeldung AT' } } },
+      rpName: 'Example GmbH',
+      serverURL: 'https://example.com',
+    })
+
+    const email = await buildMagicLinkEmail(options, {
+      email: 'a@example.com',
+      language: 'de-AT',
+      url: 'https://example.com/x',
+    })
+
+    expect(email.html).toContain('Anmeldung AT')
+  })
+
+  it('calls translate for every text with the built-in default and the variables', async () => {
+    const seen: string[] = []
+    const options = resolveOptions({
+      email: {
+        messages: { de: { title: 'Anmeldung' } },
+        translate: ({ defaultText, key, language, template, variables }) => {
+          seen.push(`${template}:${language}:${key}:${defaultText}:${variables.productName}`)
+
+          return key === 'title' ? `${defaultText}!` : undefined
+        },
+      },
+      rpName: 'Example GmbH',
+      serverURL: 'https://example.com',
+    })
+
+    const email = await buildMagicLinkEmail(options, {
+      email: 'a@example.com',
+      language: 'de',
+      url: 'https://example.com/x',
+    })
+
+    expect(email.html).toContain('Anmeldung!')
+    // `translate` runs after `messages`, so it sees the app's own text.
+    expect(seen).toContain('magicLink:de:title:Anmeldung:Example GmbH')
+  })
+
+  it('applies a per-context override on top of the global one', () => {
+    const options = resolveOptions({
+      contexts: { backoffice: { email: { messages: { en: { title: 'Back office' } } } } },
+      email: { messages: { en: { subject: 'Global subject' } } },
+      serverURL: 'https://example.com',
+    })
+
+    const email = buildPasskeyAddedEmail(options, {
+      context: 'backoffice',
+      deviceName: 'iPhone',
+      language: 'en',
+    })
+
+    expect(email.html).toContain('Back office')
+    expect(email.subject).toBe('Global subject')
+  })
+})
+
 describe('buildPasskeyAddedEmail', () => {
   it('names the device and warns in German', () => {
     const email = buildPasskeyAddedEmail(base, { deviceName: 'iPhone', language: 'de' })

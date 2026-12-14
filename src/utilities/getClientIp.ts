@@ -1,6 +1,41 @@
 import type { PayloadRequest } from 'payload'
 
-import { DEFAULT_CLIENT_IP_HEADERS } from '../types'
+import { DEFAULT_CLIENT_IP_HEADERS, VERCEL_CLIENT_IP_HEADERS } from '../types'
+
+/**
+ * Headers that the runtime of the current environment is known to overwrite on
+ * every request, and that are therefore trustworthy *there*.
+ *
+ * Vercel replaces `x-vercel-forwarded-for` at its edge, which is why the plugin
+ * auto-detects it as a convenience when `VERCEL` is set. It does **not** mean
+ * the same header is trustworthy anywhere else: a client can send
+ * `x-vercel-forwarded-for` itself to any other host.
+ */
+export const ENVIRONMENT_TRUSTED_CLIENT_IP_HEADERS: Record<string, string[]> = {
+  vercel: VERCEL_CLIENT_IP_HEADERS,
+}
+
+/**
+ * Returns the configured client IP headers that nothing in this environment is
+ * known to overwrite, i.e. headers a client can spoof to hand itself a fresh
+ * rate limit bucket on every request.
+ *
+ * The checkout is deliberate: the result is `[]` (nothing to warn about) only
+ * when *every* configured header is overwritten by the edge this runtime
+ * provides — on Vercel, `x-vercel-forwarded-for`. Everything else, including the
+ * generic `x-forwarded-for` default and any custom header, is reported, because
+ * the plugin cannot see the proxy in front of the app.
+ */
+export function findSpoofableClientIpHeaders(
+  headers: string[],
+  env: Record<string, string | undefined> = process.env,
+): string[] {
+  const trusted = (env.VERCEL ? ENVIRONMENT_TRUSTED_CLIENT_IP_HEADERS.vercel : []) ?? []
+
+  return headers
+    .map((header) => header.toLowerCase().trim())
+    .filter((header) => header.length > 0 && !trusted.includes(header))
+}
 
 export interface ClientIpOptions {
   /**

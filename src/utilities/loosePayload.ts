@@ -36,6 +36,7 @@ export interface LoosePayload {
   delete: (args: {
     collection: string
     id?: number | string
+    limit?: number
     overrideAccess?: boolean
     req?: PayloadRequest
     where?: Where

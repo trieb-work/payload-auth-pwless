@@ -3,6 +3,7 @@ import type { CollectionConfig, Config } from 'payload'
 import { describe, expect, it, vi } from 'vitest'
 
 import { createMockPayload } from '../tests/helpers/mockPayload'
+import { pluginTranslations } from './i18n/translations'
 import { authPlugin } from './plugin'
 
 function incomingConfig(usersAuth: Record<string, unknown> = { auth: true }): Config {
@@ -28,6 +29,16 @@ function apply(
 
   // The Plugin type allows an async config; this plugin is synchronous.
   return plugin(incomingConfig(usersAuth)) as Config
+}
+
+/**
+ * Applies the plugin to a config that already carries an i18n section, which is
+ * what decides the languages the plugin may merge its strings into.
+ */
+function applyWithI18n(i18n: Record<string, unknown>) {
+  const plugin = authPlugin({ serverURL: 'https://example.com' })
+
+  return plugin({ ...incomingConfig(), i18n } as unknown as Config) as Config
 }
 
 function usersCollection(config: Config) {
@@ -114,31 +125,53 @@ describe('authPlugin config transformation', () => {
     expect(paths).toContain('/auth/logout')
   })
 
-  it('injects German and English admin translations', () => {
+  it('does not add any language to an app that configured none', () => {
     const i18n = apply().i18n as {
-      supportedLanguages: Record<string, { dateFNSKey?: string; translations?: unknown }>
+      supportedLanguages?: Record<string, unknown>
       translations: Record<string, Record<string, unknown>>
     }
 
-    // `supportedLanguages` must hold real Payload language objects (with the
-    // full built-in translation set), otherwise initI18n throws.
-    expect(i18n.supportedLanguages.de.dateFNSKey).toBe('de')
-    expect(i18n.supportedLanguages.en.dateFNSKey).toBe('en-US')
-    expect(i18n.supportedLanguages.de.translations).toBeDefined()
-
-    expect(i18n.translations.de.payloadAuthPlugin).toBeDefined()
+    // Payload's own default (`{ supportedLanguages: { en } }`) must stay in
+    // charge: the plugin ships `de` copy but has no business advertising a
+    // language the app never configured.
+    expect(i18n.supportedLanguages).toBeUndefined()
     expect(i18n.translations.en.payloadAuthPlugin).toBeDefined()
+    expect(i18n.translations.de).toBeUndefined()
   })
 
-  it('lets the app override the plugin strings and drop a language', () => {
-    const config = apply()
-    const i18n = {
-      ...(config.i18n as Record<string, unknown>),
-      ...((config.i18n as { supportedLanguages?: Record<string, unknown> }).supportedLanguages ??
-        {}),
-    } as { supportedLanguages?: Record<string, unknown> }
+  it('merges plugin strings only into the languages the app supports', () => {
+    const i18n = applyWithI18n({ supportedLanguages: { de: { dateFNSKey: 'de' } } }).i18n as {
+      supportedLanguages: Record<string, unknown>
+      translations: Record<string, Record<string, unknown>>
+    }
 
-    expect(Object.keys(i18n.supportedLanguages ?? {})).toEqual(expect.arrayContaining(['de', 'en']))
+    expect(Object.keys(i18n.supportedLanguages)).toEqual(['de'])
+    expect(i18n.translations.de.payloadAuthPlugin).toBeDefined()
+    expect(i18n.translations.en).toBeUndefined()
+  })
+
+  it('falls back to the English copy for a language the plugin does not ship', () => {
+    const i18n = applyWithI18n({ fallbackLanguage: 'fr', supportedLanguages: { fr: {} } }).i18n as {
+      supportedLanguages: Record<string, unknown>
+      translations: Record<string, Record<string, unknown>>
+    }
+
+    expect(Object.keys(i18n.supportedLanguages)).toEqual(['fr'])
+    expect(i18n.translations.fr.payloadAuthPlugin).toEqual(pluginTranslations.en.payloadAuthPlugin)
+  })
+
+  it('lets the app override a single plugin string without losing the rest', () => {
+    const i18n = applyWithI18n({
+      supportedLanguages: { de: { dateFNSKey: 'de' } },
+      translations: { de: { payloadAuthPlugin: { magicLink: { submit: 'Link anfordern' } } } },
+    }).i18n as { translations: Record<string, Record<string, unknown>> }
+
+    const plugin = i18n.translations.de.payloadAuthPlugin as {
+      magicLink: Record<string, string>
+    }
+
+    expect(plugin.magicLink.submit).toBe('Link anfordern')
+    expect(plugin.magicLink.sent).toBe(pluginTranslations.de.payloadAuthPlugin.magicLink.sent)
   })
 
   it('injects the login components and the passkey prompt', () => {
@@ -275,12 +308,70 @@ describe('startup diagnostics', () => {
     expect(logger.error).toHaveBeenCalledWith(expect.stringContaining('other.test'))
   })
 
-  it('warns about trusting x-forwarded-for outside Vercel', async () => {
+  function rateLimitWarnings(logger: { warn: ReturnType<typeof vi.fn> }): string[] {
+    return logger.warn.mock.calls
+      .map((call) => String(call[0]))
+      .filter((message) => message.includes('rate limiting trusts'))
+  }
+
+  it('warns whenever a header is trusted that nothing is known to overwrite', async () => {
+    delete process.env.VERCEL
+
     const logger = await runOnInit({
       access: { allowedRoles: ['admin'] },
-      rateLimit: { clientIpHeaders: ['x-forwarded-for'] },
+      rateLimit: { clientIpHeaders: ['x-forwarded-for', 'cf-connecting-ip'] },
     })
 
-    expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining('x-forwarded-for'))
+    // The warning is not limited to the generic `x-forwarded-for`: every
+    // configured header the runtime does not overwrite is named.
+    expect(rateLimitWarnings(logger)).toHaveLength(1)
+    expect(rateLimitWarnings(logger)[0]).toContain('"x-forwarded-for"')
+    expect(rateLimitWarnings(logger)[0]).toContain('"cf-connecting-ip"')
+  })
+
+  it('warns about x-vercel-forwarded-for on a topology that is not Vercel', async () => {
+    delete process.env.VERCEL
+
+    const logger = await runOnInit({
+      access: { allowedRoles: ['admin'] },
+      rateLimit: { clientIpHeaders: ['x-vercel-forwarded-for'] },
+    })
+
+    expect(rateLimitWarnings(logger)[0]).toContain('"x-vercel-forwarded-for"')
+  })
+
+  it('stays quiet about the one header Vercel overwrites, and about trusting none', async () => {
+    process.env.VERCEL = '1'
+
+    try {
+      const onVercel = await runOnInit({
+        access: { allowedRoles: ['admin'] },
+        rateLimit: { clientIpHeaders: ['x-vercel-forwarded-for'] },
+      })
+      const trustingNone = await runOnInit({
+        access: { allowedRoles: ['admin'] },
+        rateLimit: { clientIpHeaders: [] },
+      })
+
+      expect(rateLimitWarnings(onVercel)).toHaveLength(0)
+      expect(rateLimitWarnings(trustingNone)).toHaveLength(0)
+    } finally {
+      delete process.env.VERCEL
+    }
+  })
+
+  it('warns about the generic header even on Vercel, which does not overwrite it', async () => {
+    process.env.VERCEL = '1'
+
+    try {
+      const logger = await runOnInit({
+        access: { allowedRoles: ['admin'] },
+        rateLimit: { clientIpHeaders: ['x-forwarded-for'] },
+      })
+
+      expect(rateLimitWarnings(logger)[0]).toContain('"x-forwarded-for"')
+    } finally {
+      delete process.env.VERCEL
+    }
   })
 })

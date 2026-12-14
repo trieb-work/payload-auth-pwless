@@ -73,7 +73,7 @@ const buildConfigWithMemoryDB = async () => {
             ],
             saveToJWT: true,
           },
-          // Sparrer-style roles: a relationship to a separate `roles`
+          // Relationship roles: a relationship to a separate `roles`
           // collection. Used by the integration test that proves
           // `access.allowedRoles` works with populated/relationship roles.
           {

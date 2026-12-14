@@ -1,10 +1,10 @@
-import type { PluginLanguage } from '../types'
-
 /**
- * Texts for the plugin's transactional emails, in German and English.
+ * Built-in texts for the plugin's transactional emails, in German and English.
  *
- * The German copy uses the formal "Sie" form, matching the audience of the
- * sites this plugin is used on.
+ * The copy is deliberately generic: it names the action ("sign in"), never a
+ * product, brand, industry or audience. Wording and additional languages belong
+ * to the consuming app — see `email.messages` and `email.translate`, which
+ * override these texts without forking the templates.
  */
 export interface EmailCopy {
   /** Label of the call-to-action button. Omitted for mails without a CTA. */
@@ -19,8 +19,14 @@ export interface EmailCopy {
   title: string
 }
 
+/**
+ * Every text of one mail: the shared `EmailCopy` plus the body paragraph.
+ */
+export type EmailTexts = { body: string } & EmailCopy
+
 export interface MagicLinkCopyArgs {
-  language: PluginLanguage
+  /** BCP-47 language tag; German copy is used for `de*`, English otherwise. */
+  language: string
   productName: string
   /** First name of the recipient, when known. */
   recipientName?: string
@@ -29,22 +35,32 @@ export interface MagicLinkCopyArgs {
 
 export interface PasskeyAddedCopyArgs {
   deviceName: string
-  language: PluginLanguage
+  /** BCP-47 language tag; German copy is used for `de*`, English otherwise. */
+  language: string
   productName: string
 }
 
-function greeting(language: PluginLanguage, recipientName?: string): string {
-  if (recipientName) {
-    return language === 'de' ? `Hallo ${recipientName},` : `Hi ${recipientName},`
-  }
-
-  return language === 'de' ? 'Hallo,' : 'Hello,'
+/**
+ * True for every `de` tag (`'de'`, `'de-DE'`, `'de-AT'`). Everything else uses
+ * the English copy, so an app that added a language through `email.messages`
+ * still gets a complete mail for its un-overridden keys.
+ */
+function isGermanLanguage(language: string): boolean {
+  return language.toLowerCase().startsWith('de')
 }
 
-export function magicLinkCopy(args: MagicLinkCopyArgs): { body: string } & EmailCopy {
+function greeting(language: string, recipientName?: string): string {
+  if (recipientName) {
+    return isGermanLanguage(language) ? `Hallo ${recipientName},` : `Hi ${recipientName},`
+  }
+
+  return isGermanLanguage(language) ? 'Hallo,' : 'Hello,'
+}
+
+export function magicLinkCopy(args: MagicLinkCopyArgs): EmailTexts {
   const { language, productName, recipientName, validityMinutes } = args
 
-  if (language === 'de') {
+  if (isGermanLanguage(language)) {
     return {
       body: `${greeting(language, recipientName)} tippen Sie auf den Button, um sich bei ${productName} anzumelden. Ein Passwort brauchen Sie nicht.`,
       buttonLabel: 'Jetzt anmelden',
@@ -68,10 +84,10 @@ export function magicLinkCopy(args: MagicLinkCopyArgs): { body: string } & Email
   }
 }
 
-export function passkeyAddedCopy(args: PasskeyAddedCopyArgs): { body: string } & EmailCopy {
+export function passkeyAddedCopy(args: PasskeyAddedCopyArgs): EmailTexts {
   const { deviceName, language, productName } = args
 
-  if (language === 'de') {
+  if (isGermanLanguage(language)) {
     return {
       body: `Für Ihr Konto bei ${productName} wurde ein neuer Passkey „${deviceName}“ gespeichert. Ab sofort können Sie sich auf diesem Gerät ohne E-Mail anmelden.`,
       fallbackNote: '',

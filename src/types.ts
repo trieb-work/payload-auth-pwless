@@ -1,5 +1,7 @@
 import type { Payload, PayloadRequest } from 'payload'
 
+import { DEFAULT_ROLE_DOCUMENT_KEYS } from './utilities/access'
+
 /**
  * Default lifetime of the Payload auth JWT (and of the matching entry in the
  * user's `sessions` array) in seconds.
@@ -47,7 +49,10 @@ export const CHALLENGE_COOKIE_NAME = 'payload-auth-challenge'
 export const CHALLENGE_COOKIE_PATH = '/api/auth/webauthn'
 
 /**
- * Supported UI/mail languages shipped by the plugin.
+ * Languages the plugin ships *admin UI* copy for. Payload's language switcher
+ * only ever offers the languages the host app configured, and the plugin merges
+ * its strings into those; email copy is not limited to this set (see
+ * `MagicLinkEmailConfig.messages`).
  */
 export type PluginLanguage = 'de' | 'en'
 
@@ -69,16 +74,72 @@ export interface EmailBrandingConfig {
   /** Legal/help text shown in the footer. */
   footerText?: string
   /**
-   * Language of the email texts. Defaults to the request language
-   * (`req.i18n.language`) and falls back to `en`.
+   * Force a language for the emails, as a BCP-47 tag (`'de'`, `'de-DE'`,
+   * `'fr'`). Defaults to the request language and falls back to English for
+   * every language the plugin does not ship copy for.
    */
-  locale?: PluginLanguage
+  locale?: string
   /** Absolute URL of a logo image shown in the header. */
   logoUrl?: string
   /** Hex color used for the call-to-action button and accents. */
   primaryColor?: string
   /** Product name shown in the header and text. */
   productName?: string
+}
+
+/**
+ * The texts of a transactional email, all optional so an app can replace single
+ * strings instead of the whole mail.
+ */
+export interface EmailMessageOverrides {
+  /** The first paragraph. */
+  body?: string
+  /** Label of the call-to-action button. */
+  buttonLabel?: string
+  /** Hint shown under the button with the raw URL as a fallback. */
+  fallbackNote?: string
+  /** Small print under the button. */
+  note?: string
+  /** Inbox preview line. */
+  preheader?: string
+  /** Mail subject. */
+  subject?: string
+  /** Headline of the mail. */
+  title?: string
+}
+
+/**
+ * The texts of one mail, as passed to `translate`.
+ */
+export type EmailMessageKey = keyof EmailMessageOverrides
+
+/**
+ * Which mail is being rendered.
+ */
+export type EmailTemplateName = 'magicLink' | 'passkeyAdded'
+
+/**
+ * Arguments passed to the `email.translate` callback.
+ */
+export interface EmailMessageTranslateArgs {
+  /**
+   * The text that would be used without this callback, with `variables` already
+   * substituted. Return it unchanged (or `undefined`) to keep the built-in copy.
+   */
+  defaultText: string
+  /** Which text is being built. */
+  key: EmailMessageKey
+  /** The resolved language tag, e.g. `'de'`, `'de-DE'` or `'fr'`. */
+  language: string
+  /** Which mail is being rendered. */
+  template: EmailTemplateName
+  /** The values already substituted into `defaultText`. */
+  variables: {
+    deviceName?: string
+    productName: string
+    recipientName?: string
+    validityMinutes?: number
+  }
 }
 
 /**
@@ -89,8 +150,8 @@ export interface MagicLinkEmailArgs {
   context?: string
   /** Recipient email address. */
   email: string
-  /** Language the email is rendered in. */
-  language?: PluginLanguage
+  /** Language the email is rendered in (a BCP-47 tag). */
+  language?: string
   /** The fully-qualified magic link URL. */
   url: string
 }
@@ -116,6 +177,15 @@ export interface MagicLinkEmailConfig {
    */
   from?: string
   /**
+   * Replace single texts of the built-in mails, keyed by language tag. The
+   * plugin ships German and English copy; use this to reword it, or to add copy
+   * for a language the plugin does not ship (`{ fr: { subject: '…' } }`) without
+   * forking the templates. Every key you leave out keeps its built-in text, and
+   * a region-specific entry (`'de-AT'`) wins over the language's own entry
+   * (`'de'`).
+   */
+  messages?: Partial<Record<string, EmailMessageOverrides>>
+  /**
    * Send a "new passkey added" security notification to the account owner.
    * @default true
    */
@@ -124,6 +194,13 @@ export interface MagicLinkEmailConfig {
    * The email subject. A localized default is used when omitted.
    */
   subject?: ((args: { context?: string }) => string) | string
+  /**
+   * Called for every text of every mail, after `messages` was applied. Return a
+   * string to replace the built-in copy, or `undefined` to keep it. This is the
+   * escape hatch for copy that needs a variable the built-in texts do not
+   * expose.
+   */
+  translate?: (args: EmailMessageTranslateArgs) => string | undefined
 }
 
 /**
@@ -180,8 +257,8 @@ export type AccessMethod =
  * Arguments passed to `access.isAllowed`.
  *
  * `user` is the user document the session would be issued for, hydrated with
- * `depth: 1` by the plugin, so relationship fields (e.g. a Sparrer-style
- * `roles` → `roles` collection) arrive as populated documents. It is `null`
+ * `depth: 1` by the plugin, so relationship fields (e.g. a `users.roles` →
+ * `roles` relationship) arrive as populated documents. It is `null`
  * only for `method: 'password-login'`/`'password-reset'` where Payload has no
  * user yet, and it is a *prospective* document (`{ email }`) when a login would
  * create the account (OAuth / magic link self-registration).
@@ -204,9 +281,9 @@ export interface AccessCheckArgs {
  *
  * The default resolver handles the common shapes out of the box: a plain
  * string, string arrays, relationship ids and populated relationship documents
- * (from which `id` plus the first non-empty of `slug`/`name`/`role`/`value`/
- * `title` is used). Configure `resolveRoles` when roles live behind a
- * relationship that is *not* populated for you — e.g. a `users.roles` →
+ * (from which `id` plus every key listed in `access.roleDocumentKeys` is used —
+ * by default `slug` and `id`). Configure `resolveRoles` when roles live behind
+ * a relationship that is *not* populated for you — e.g. a `users.roles` →
  * `roles` relationship loaded with `depth: 0`.
  */
 export type RoleResolver = (args: {
@@ -273,6 +350,14 @@ export interface AccessConfig {
    * @default true
    */
   revokeSessionsOnAccessChange?: boolean
+  /**
+   * Keys read from a *populated* relationship document to derive the role
+   * name(s). The document id is always included on top of these keys, so
+   * `allowedRoles` may list a role name, a role id, or both. Set this when your
+   * roles collection stores the name in a field the default does not cover.
+   * @default ['slug', 'id']
+   */
+  roleDocumentKeys?: string[]
   /**
    * @deprecated Use `roleFields` (or `isAllowed`) instead. Kept for backwards
    * compatibility and treated as `roleFields: [roleField]`.
@@ -487,8 +572,6 @@ export interface RateLimitConfig {
    * other topology set this explicitly. Set it to an empty array on a deployment
    * without a sanitizing proxy: all clients then share one bucket, which is
    * safer than handing an attacker a fresh bucket per request.
-   *
-   * Sparrer deployment (Vercel): `['x-vercel-forwarded-for']`.
    */
   clientIpHeaders?: string[]
   /** Turn rate limiting off (not recommended in production). @default true */
@@ -705,14 +788,14 @@ export interface PayloadAuthPluginConfig {
   rateLimitCollectionSlug?: string
   /**
    * WebAuthn Relying Party ID (typically the domain without port), e.g.
-   * `'sparrer-immobilien.de'` or `'www.sparrer-immobilien.de'`.
+   * `'example.com'` or `'www.example.com'`.
    *
    * When set, this value **wins over the request hostname**: the plugin only
    * serves ceremonies for origins whose host is the rpID or a subdomain of it
-   * (so `rpID: 'sparrer-immobilien.de'` accepts both the apex and `www`) and
-   * never derives the rpID from `Host` again. When omitted, the rpID is derived
-   * from the allowlisted request origin, falling back to `serverURL` — with a
-   * warning in production, where that fallback is not what you want.
+   * (so `rpID: 'example.com'` accepts both the apex and `www`) and never derives
+   * the rpID from `Host` again. When omitted, the rpID is derived from the
+   * allowlisted request origin, falling back to `serverURL` — with a warning in
+   * production, where that fallback is not what you want.
    */
   rpID?: string
   /**
@@ -764,6 +847,7 @@ export interface ResolvedAuthPluginOptions {
     isAllowed: AccessConfig['isAllowed']
     resolveRoles: AccessConfig['resolveRoles']
     revokeSessionsOnAccessChange: boolean
+    roleDocumentKeys: string[]
     roleFields: string[]
   }
   accountLockout: Required<AccountLockoutConfig>
@@ -1007,6 +1091,7 @@ export function resolveOptions(opts: PayloadAuthPluginConfig = {}): ResolvedAuth
       isAllowed: opts.access?.isAllowed,
       resolveRoles: opts.access?.resolveRoles,
       revokeSessionsOnAccessChange: opts.access?.revokeSessionsOnAccessChange ?? true,
+      roleDocumentKeys: opts.access?.roleDocumentKeys ?? [...DEFAULT_ROLE_DOCUMENT_KEYS],
       roleFields,
     },
     accountLockout: {

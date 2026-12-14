@@ -89,7 +89,6 @@
     ]
   },
   "dependencies": {
-    "@payloadcms/translations": "^3.0.0",
     "@simplewebauthn/browser": "^13.1.1",
     "@simplewebauthn/server": "^13.1.1",
     "jose": "^6.0.10"
@@ -133,6 +132,7 @@
     "vitest": "4.1.5"
   },
   "peerDependencies": {
+    "@payloadcms/translations": "^3.0.0",
     "@payloadcms/ui": "^3.0.0",
     "next": "^15.0.0 || ^16.0.0",
     "payload": "^3.0.0",

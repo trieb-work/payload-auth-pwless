@@ -38,10 +38,10 @@ beforeEach(() => {
 })
 
 describe('resolveWebAuthnRP — rpID configured', () => {
-  const sparrer = makeOptions({
-    allowedOrigins: ['https://sparrer-immobilien.de', 'https://www.sparrer-immobilien.de'],
-    rpID: 'sparrer-immobilien.de',
-    serverURL: 'https://www.sparrer-immobilien.de',
+  const multiHost = makeOptions({
+    allowedOrigins: ['https://example.com', 'https://www.example.com'],
+    rpID: 'example.com',
+    serverURL: 'https://www.example.com',
   })
 
   it('keeps the configured rpID and serves the www origin under it', () => {
@@ -49,36 +49,36 @@ describe('resolveWebAuthnRP — rpID configured', () => {
     // host, so `www.` produced `www.example.com` while every migrated passkey
     // was scoped to the apex — silently breaking all of them.
     const req = makeReq(
-      { host: 'www.sparrer-immobilien.de', 'x-forwarded-proto': 'https' },
-      'https://www.sparrer-immobilien.de/',
+      { host: 'www.example.com', 'x-forwarded-proto': 'https' },
+      'https://www.example.com/',
     )
 
-    const { origin, rpID, usedFallbackRpID } = resolveWebAuthnRP(req, sparrer)
+    const { origin, rpID, usedFallbackRpID } = resolveWebAuthnRP(req, multiHost)
 
-    expect(rpID).toBe('sparrer-immobilien.de')
-    expect(origin).toBe('https://www.sparrer-immobilien.de')
+    expect(rpID).toBe('example.com')
+    expect(origin).toBe('https://www.example.com')
     expect(usedFallbackRpID).toBe(false)
   })
 
   it('serves the apex origin as well (list of allowed origins)', () => {
     const req = makeReq(
-      { host: 'sparrer-immobilien.de', 'x-forwarded-proto': 'https' },
-      'https://sparrer-immobilien.de/login',
+      { host: 'example.com', 'x-forwarded-proto': 'https' },
+      'https://example.com/login',
     )
 
-    const { origin, rpID } = resolveWebAuthnRP(req, sparrer)
+    const { origin, rpID } = resolveWebAuthnRP(req, multiHost)
 
-    expect(rpID).toBe('sparrer-immobilien.de')
-    expect(origin).toBe('https://sparrer-immobilien.de')
+    expect(rpID).toBe('example.com')
+    expect(origin).toBe('https://example.com')
   })
 
   it('never derives a different domain from a forged host header', () => {
-    const req = makeReq({ host: 'evil.example.com' }, 'http://evil.example.com/')
+    const req = makeReq({ host: 'evil.example.net' }, 'https://evil.example.net/')
 
-    const { origin, rpID } = resolveWebAuthnRP(req, sparrer)
+    const { origin, rpID } = resolveWebAuthnRP(req, multiHost)
 
-    expect(rpID).toBe('sparrer-immobilien.de')
-    expect(origin).toBe('https://www.sparrer-immobilien.de')
+    expect(rpID).toBe('example.com')
+    expect(origin).toBe('https://www.example.com')
     expect(logger.warn).toHaveBeenCalled()
   })
 

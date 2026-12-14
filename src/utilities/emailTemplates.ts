@@ -1,17 +1,20 @@
 import type {
   EmailBrandingConfig,
+  EmailMessageKey,
+  EmailMessageOverrides,
+  EmailMessageTranslateArgs,
+  EmailTemplateName,
   MagicLinkEmailConfig,
-  PluginLanguage,
   ResolvedAuthPluginOptions,
 } from '../types'
 
-import { magicLinkCopy, passkeyAddedCopy } from './emailMessages'
+import { type EmailTexts, magicLinkCopy, passkeyAddedCopy } from './emailMessages'
 
 const DEFAULT_PRIMARY_COLOR = '#2563eb'
 
 export interface ResolvedEmailBranding {
   footerText?: string
-  locale?: PluginLanguage
+  locale?: string
   logoUrl?: string
   primaryColor: string
   productName: string
@@ -32,14 +35,25 @@ export function resolveEmailConfig(
   context?: string,
 ): MagicLinkEmailConfig {
   const contextEmail = context ? options.contexts[context]?.email : undefined
+  const messages: MagicLinkEmailConfig['messages'] = {}
+
+  // Merged per language as well as per key: a context that overrides one text
+  // must not drop the global copy for the other texts of that language.
+  for (const source of [options.email.messages, contextEmail?.messages]) {
+    for (const [language, copy] of Object.entries(source ?? {})) {
+      messages[language] = { ...(messages[language] ?? {}), ...(copy ?? {}) }
+    }
+  }
 
   return {
     branding: { ...options.email.branding, ...contextEmail?.branding },
     buildEmailHTML: contextEmail?.buildEmailHTML ?? options.email.buildEmailHTML,
     from: contextEmail?.from ?? options.email.from,
+    messages: Object.keys(messages).length > 0 ? messages : undefined,
     notifyOnPasskeyAdded:
       contextEmail?.notifyOnPasskeyAdded ?? options.email.notifyOnPasskeyAdded ?? true,
     subject: contextEmail?.subject ?? options.email.subject,
+    translate: contextEmail?.translate ?? options.email.translate,
   }
 }
 
@@ -58,7 +72,7 @@ export function resolveEmailFrom(config: MagicLinkEmailConfig): string {
  */
 export function resolveEmailBranding(
   config: MagicLinkEmailConfig,
-  language: PluginLanguage,
+  language: string,
   fallbackProductName: string,
 ): ResolvedEmailBranding {
   const branding: EmailBrandingConfig = config.branding ?? {}
@@ -70,6 +84,89 @@ export function resolveEmailBranding(
     primaryColor: branding.primaryColor || DEFAULT_PRIMARY_COLOR,
     productName: branding.productName || fallbackProductName,
   }
+}
+
+/**
+ * Picks the `email.messages` entry for a language tag: the language's own entry
+ * (`'de'`) is the base, a region-specific one (`'de-AT'`) wins on top. Keys are
+ * matched case-insensitively, so `'de-AT'` and `'de-at'` are the same language.
+ */
+function overridesForLanguage(
+  messages: MagicLinkEmailConfig['messages'],
+  language: string,
+): EmailMessageOverrides {
+  if (!messages) {
+    return {}
+  }
+
+  const byTag: Record<string, EmailMessageOverrides> = {}
+
+  for (const [key, copy] of Object.entries(messages)) {
+    byTag[key.toLowerCase()] = copy ?? {}
+  }
+
+  const tag = language.toLowerCase()
+
+  return { ...(byTag[tag.split('-')[0]] ?? {}), ...(byTag[tag] ?? {}) }
+}
+
+/**
+ * Applies `email.messages` and `email.translate` on top of the built-in copy.
+ *
+ * `messages` replaces whole texts; `translate` runs afterwards for every text
+ * and sees the effective default, so it can stay partial (return `undefined` for
+ * everything it does not care about) and can interpolate variables the built-in
+ * texts do not expose.
+ */
+function applyEmailTextOverrides(args: {
+  config: MagicLinkEmailConfig
+  language: string
+  template: EmailTemplateName
+  texts: EmailTexts
+  variables: EmailMessageTranslateArgs['variables']
+}): EmailTexts {
+  const { config, language, template, variables } = args
+  const overrides = overridesForLanguage(config.messages, language)
+  const texts: Record<EmailMessageKey, string | undefined> = {
+    body: args.texts.body,
+    buttonLabel: args.texts.buttonLabel,
+    fallbackNote: args.texts.fallbackNote,
+    note: args.texts.note,
+    preheader: args.texts.preheader,
+    subject: args.texts.subject,
+    title: args.texts.title,
+  }
+  const keys: EmailMessageKey[] = [
+    'body',
+    'buttonLabel',
+    'fallbackNote',
+    'note',
+    'preheader',
+    'subject',
+    'title',
+  ]
+
+  for (const key of keys) {
+    const override = overrides[key]
+
+    if (typeof override === 'string') {
+      texts[key] = override
+    }
+
+    const translated = config.translate?.({
+      defaultText: texts[key] ?? '',
+      key,
+      language,
+      template,
+      variables,
+    })
+
+    if (typeof translated === 'string' && translated.length > 0) {
+      texts[key] = translated
+    }
+  }
+
+  return texts as EmailTexts
 }
 
 function escapeHtml(value: string): string {
@@ -192,23 +289,16 @@ function renderPlainText(args: {
 }
 
 /**
- * Neutral branded default magic link email. Exported so consuming apps can use
- * it as the basis for `buildEmailHTML`.
+ * Neutral branded default magic link email. Kept internal: it renders the
+ * already-resolved texts, so `email.messages` / `email.translate` and per-context
+ * overrides are honoured. Apps that want full control pass `buildEmailHTML`.
  */
-export function buildDefaultMagicLinkEmail(args: {
+function buildDefaultMagicLinkEmail(args: {
   branding: ResolvedEmailBranding
-  language: PluginLanguage
-  productName: string
-  recipientName?: string
+  copy: EmailTexts
   url: string
-  validityMinutes: number
 }): string {
-  const copy = magicLinkCopy({
-    language: args.language,
-    productName: args.productName,
-    recipientName: args.recipientName,
-    validityMinutes: args.validityMinutes,
-  })
+  const { copy } = args
 
   return renderEmailLayout({
     body: copy.body,
@@ -230,7 +320,7 @@ export async function buildMagicLinkEmail(
   args: {
     context?: string
     email: string
-    language: PluginLanguage
+    language: string
     recipientName?: string
     url: string
   },
@@ -240,11 +330,21 @@ export async function buildMagicLinkEmail(
   const language = branding.locale ?? args.language
   const validityMinutes = Math.max(1, Math.round(options.tokens.magicLinkValidity / 60))
 
-  const copy = magicLinkCopy({
+  const copy = applyEmailTextOverrides({
+    config,
     language,
-    productName: branding.productName,
-    recipientName: args.recipientName,
-    validityMinutes,
+    template: 'magicLink',
+    texts: magicLinkCopy({
+      language,
+      productName: branding.productName,
+      recipientName: args.recipientName,
+      validityMinutes,
+    }),
+    variables: {
+      productName: branding.productName,
+      recipientName: args.recipientName,
+      validityMinutes,
+    },
   })
 
   const html =
@@ -255,14 +355,7 @@ export async function buildMagicLinkEmail(
         language,
         url: args.url,
       })
-    : buildDefaultMagicLinkEmail({
-        branding,
-        language,
-        productName: branding.productName,
-        recipientName: args.recipientName,
-        url: args.url,
-        validityMinutes,
-      })
+    : buildDefaultMagicLinkEmail({ branding, copy, url: args.url })
 
   const subject =
     typeof config.subject === 'function' ?
@@ -287,16 +380,22 @@ export async function buildMagicLinkEmail(
  */
 export function buildPasskeyAddedEmail(
   options: ResolvedAuthPluginOptions,
-  args: { context?: string; deviceName: string; language: PluginLanguage },
+  args: { context?: string; deviceName: string; language: string },
 ): RenderedEmail {
   const config = resolveEmailConfig(options, args.context)
   const branding = resolveEmailBranding(config, args.language, options.rpName)
   const language = branding.locale ?? args.language
 
-  const copy = passkeyAddedCopy({
-    deviceName: args.deviceName,
+  const copy = applyEmailTextOverrides({
+    config,
     language,
-    productName: branding.productName,
+    template: 'passkeyAdded',
+    texts: passkeyAddedCopy({
+      deviceName: args.deviceName,
+      language,
+      productName: branding.productName,
+    }),
+    variables: { deviceName: args.deviceName, productName: branding.productName },
   })
 
   return {
