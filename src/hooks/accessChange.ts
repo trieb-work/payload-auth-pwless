@@ -65,17 +65,23 @@ function isUnchanged(previous: unknown, next: unknown): boolean {
 export function createRevokeSessionsOnAccessChangeHook(
   options: ResolvedAuthPluginOptions,
 ): CollectionAfterChangeHook {
-  return async ({ doc, operation, previousDoc, req }) => {
+  return async ({ data, doc, operation, previousDoc, req }) => {
     if (!options.access.revokeSessionsOnAccessChange || operation !== 'update' || !previousDoc) {
       return doc
     }
 
+    // Compare the incoming patch (`data`) with `previousDoc`, not `doc`: the
+    // two documents are read with different filters. `previousDoc` is read with
+    // full access, while `doc` has been through `afterRead` for the caller, which
+    // drops hidden and read-restricted fields and anything outside `select`. A
+    // tracked field missing from `doc` would look "changed" and log the user out
+    // although nothing was written. A field that is not in the patch was not
+    // written, so it cannot have changed.
+    const incoming = (data ?? {}) as Record<string, unknown>
     const changed = trackedFields(options).some(
       (field) =>
-        !isUnchanged(
-          (previousDoc as Record<string, unknown>)[field],
-          (doc as Record<string, unknown>)[field],
-        ),
+        Object.prototype.hasOwnProperty.call(incoming, field) &&
+        !isUnchanged((previousDoc as Record<string, unknown>)[field], incoming[field]),
     )
 
     if (!changed) {
