@@ -71,6 +71,9 @@ export interface Config {
     posts: Post;
     media: Media;
     'webauthn-credentials': WebauthnCredential;
+    'webauthn-challenges': WebauthnChallenge;
+    'magic-link-tokens': MagicLinkToken;
+    'auth-rate-limits': AuthRateLimit;
     sessions: Session;
     'payload-kv': PayloadKv;
     'payload-jobs': PayloadJob;
@@ -84,6 +87,9 @@ export interface Config {
     posts: PostsSelect<false> | PostsSelect<true>;
     media: MediaSelect<false> | MediaSelect<true>;
     'webauthn-credentials': WebauthnCredentialsSelect<false> | WebauthnCredentialsSelect<true>;
+    'webauthn-challenges': WebauthnChallengesSelect<false> | WebauthnChallengesSelect<true>;
+    'magic-link-tokens': MagicLinkTokensSelect<false> | MagicLinkTokensSelect<true>;
+    'auth-rate-limits': AuthRateLimitsSelect<false> | AuthRateLimitsSelect<true>;
     sessions: SessionsSelect<false> | SessionsSelect<true>;
     'payload-kv': PayloadKvSelect<false> | PayloadKvSelect<true>;
     'payload-jobs': PayloadJobsSelect<false> | PayloadJobsSelect<true>;
@@ -240,6 +246,53 @@ export interface WebauthnCredential {
    */
   deviceName?: string | null;
   lastUsedAt?: string | null;
+  updatedAt: string;
+  createdAt: string;
+}
+/**
+ * Short-lived WebAuthn challenges (internal)
+ *
+ * This interface was referenced by `Config`'s JSON-Schema
+ * via the `definition` "webauthn-challenges".
+ */
+export interface WebauthnChallenge {
+  id: string;
+  challenge: string;
+  type: 'registration' | 'authentication';
+  user?: (string | null) | User;
+  expiresAt: string;
+  consumedAt?: string | null;
+  updatedAt: string;
+  createdAt: string;
+}
+/**
+ * Hashed, single-use magic link tokens (internal)
+ *
+ * This interface was referenced by `Config`'s JSON-Schema
+ * via the `definition` "magic-link-tokens".
+ */
+export interface MagicLinkToken {
+  id: string;
+  tokenHash: string;
+  user: string | User;
+  email: string;
+  applicationContext?: string | null;
+  expiresAt: string;
+  consumedAt?: string | null;
+  updatedAt: string;
+  createdAt: string;
+}
+/**
+ * Database-backed rate limit counters (internal)
+ *
+ * This interface was referenced by `Config`'s JSON-Schema
+ * via the `definition` "auth-rate-limits".
+ */
+export interface AuthRateLimit {
+  id: string;
+  key: string;
+  count: number;
+  expiresAt: string;
   updatedAt: string;
   createdAt: string;
 }
@@ -403,6 +456,18 @@ export interface PayloadLockedDocument {
         value: string | WebauthnCredential;
       } | null)
     | ({
+        relationTo: 'webauthn-challenges';
+        value: string | WebauthnChallenge;
+      } | null)
+    | ({
+        relationTo: 'magic-link-tokens';
+        value: string | MagicLinkToken;
+      } | null)
+    | ({
+        relationTo: 'auth-rate-limits';
+        value: string | AuthRateLimit;
+      } | null)
+    | ({
         relationTo: 'sessions';
         value: string | Session;
       } | null);
@@ -511,6 +576,44 @@ export interface WebauthnCredentialsSelect<T extends boolean = true> {
   transports?: T;
   deviceName?: T;
   lastUsedAt?: T;
+  updatedAt?: T;
+  createdAt?: T;
+}
+/**
+ * This interface was referenced by `Config`'s JSON-Schema
+ * via the `definition` "webauthn-challenges_select".
+ */
+export interface WebauthnChallengesSelect<T extends boolean = true> {
+  challenge?: T;
+  type?: T;
+  user?: T;
+  expiresAt?: T;
+  consumedAt?: T;
+  updatedAt?: T;
+  createdAt?: T;
+}
+/**
+ * This interface was referenced by `Config`'s JSON-Schema
+ * via the `definition` "magic-link-tokens_select".
+ */
+export interface MagicLinkTokensSelect<T extends boolean = true> {
+  tokenHash?: T;
+  user?: T;
+  email?: T;
+  applicationContext?: T;
+  expiresAt?: T;
+  consumedAt?: T;
+  updatedAt?: T;
+  createdAt?: T;
+}
+/**
+ * This interface was referenced by `Config`'s JSON-Schema
+ * via the `definition` "auth-rate-limits_select".
+ */
+export interface AuthRateLimitsSelect<T extends boolean = true> {
+  key?: T;
+  count?: T;
+  expiresAt?: T;
   updatedAt?: T;
   createdAt?: T;
 }

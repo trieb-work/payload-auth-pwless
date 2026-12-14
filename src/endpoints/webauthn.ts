@@ -26,11 +26,11 @@ import { resolveWebAuthnRP } from '../utilities/webauthnRP'
  * the `webauthn.canManageUser` option can extend this (e.g. for admin
  * support tooling).
  */
-function canManageCredentialsForUser(
+async function canManageCredentialsForUser(
   options: ResolvedAuthPluginOptions,
   reqUser: PayloadRequest['user'],
   targetUserId: string,
-): boolean {
+): Promise<boolean> {
   if (!reqUser) {
     return false
   }
@@ -38,10 +38,19 @@ function canManageCredentialsForUser(
     return true
   }
   if (options.webauthn.canManageUser) {
-    return options.webauthn.canManageUser(
-      reqUser as unknown as Record<string, unknown>,
-      targetUserId,
-    )
+    // Awaited and compared strictly: a callback written as `async` returns a
+    // Promise, which is truthy — treating it as a grant would let anyone manage
+    // anyone's passkeys.
+    try {
+      return (
+        (await options.webauthn.canManageUser(
+          reqUser as unknown as Record<string, unknown>,
+          targetUserId,
+        )) === true
+      )
+    } catch {
+      return false
+    }
   }
   return false
 }
@@ -239,7 +248,7 @@ export function createWebAuthnEndpoints(
           const url = new URL(req.url || '/', options.serverURL)
           const targetUserId = url.searchParams.get('userId') || String(user.id)
 
-          if (!canManageCredentialsForUser(options, user, targetUserId)) {
+          if (!(await canManageCredentialsForUser(options, user, targetUserId))) {
             return Response.json({ error: 'Unauthorized' }, { status: 403 })
           }
 
@@ -294,7 +303,7 @@ export function createWebAuthnEndpoints(
             return Response.json({ error: 'Credential not found' }, { status: 404 })
           }
 
-          if (!canManageCredentialsForUser(options, user, String(existing.user))) {
+          if (!(await canManageCredentialsForUser(options, user, String(existing.user)))) {
             return Response.json({ error: 'Unauthorized' }, { status: 403 })
           }
 

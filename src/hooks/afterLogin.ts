@@ -1,6 +1,6 @@
 import type { CollectionAfterLoginHook } from 'payload'
 
-import { getClientIp } from '../utilities/getClientIp'
+import { type ClientIpOptions, getClientIp } from '../utilities/getClientIp'
 import { asLoosePayload } from '../utilities/loosePayload'
 
 /**
@@ -8,10 +8,13 @@ import { asLoosePayload } from '../utilities/loosePayload'
  * Payload handles account locking natively via maxLoginAttempts/lockTime.
  * This hook only records metadata for audit purposes.
  */
-export function createTrackLastLoginHook(usersSlug: string): CollectionAfterLoginHook {
+export function createTrackLastLoginHook(
+  usersSlug: string,
+  clientIpOptions: ClientIpOptions = {},
+): CollectionAfterLoginHook {
   return async ({ req, user }) => {
     const { payload } = req
-    const clientIp = getClientIp(req)
+    const clientIp = getClientIp(req, clientIpOptions)
 
     try {
       await asLoosePayload(payload).update({

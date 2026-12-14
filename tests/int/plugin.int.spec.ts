@@ -6,6 +6,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import config from '../../dev/payload.config'
 import { createMagicLinkEndpoints } from '../../src/endpoints/magic-link'
 import { resolveOptions } from '../../src/types'
+import { cleanupExpiredAuthRecords } from '../../src/utilities/cleanupAuthRecords'
 import { asLoosePayload } from '../../src/utilities/loosePayload'
 import { cleanupExpiredSessions, createSession } from '../../src/utilities/session'
 
@@ -82,5 +83,68 @@ describe('authPlugin against a real Payload + Mongo instance', () => {
 
     const deletedCount = await cleanupExpiredSessions(payload, 'sessions')
     expect(deletedCount).toBeGreaterThan(0)
+  })
+})
+
+describe('cleanupExpiredAuthRecords against real MongoDB', () => {
+  async function countExpired(slug: string): Promise<number> {
+    return (
+      await payload.count({
+        collection: slug as never,
+        overrideAccess: true,
+        where: { expiresAt: { less_than: new Date().toISOString() } },
+      })
+    ).totalDocs
+  }
+
+  async function countAll(slug: string): Promise<number> {
+    return (await payload.count({ collection: slug as never, overrideAccess: true })).totalDocs
+  }
+
+  it('publishes the configured slugs on the Payload config', () => {
+    expect((payload.config.custom as Record<string, unknown>).payloadAuthPwless).toEqual({
+      challengesSlug: 'webauthn-challenges',
+      magicLinkTokensSlug: 'magic-link-tokens',
+      rateLimitSlug: 'auth-rate-limits',
+    })
+  })
+
+  it('removes at most `limit` expired records per run and keeps everything else', async () => {
+    const expiredBefore = await countExpired('auth-rate-limits')
+    const allBefore = await countAll('auth-rate-limits')
+
+    for (let index = 0; index < 7; index += 1) {
+      await payload.create({
+        collection: 'auth-rate-limits' as never,
+        data: {
+          count: 1,
+          expiresAt: new Date(Date.now() - 60_000 - index).toISOString(),
+          key: `int-cleanup-expired-${index}`,
+        } as never,
+        overrideAccess: true,
+      })
+    }
+    for (let index = 0; index < 3; index += 1) {
+      await payload.create({
+        collection: 'auth-rate-limits' as never,
+        data: {
+          count: 1,
+          expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
+          key: `int-cleanup-fresh-${index}`,
+        } as never,
+        overrideAccess: true,
+      })
+    }
+
+    // Bounded: only 3 of the (at least 7) expired records go.
+    const first = await cleanupExpiredAuthRecords(payload, { limit: 3 })
+    expect(first.rateLimits).toBe(3)
+    expect(await countExpired('auth-rate-limits')).toBe(expiredBefore + 7 - 3)
+
+    // Drained: a generous limit removes the rest, and never a fresh record.
+    const second = await cleanupExpiredAuthRecords(payload, { limit: 10_000 })
+    expect(second.rateLimits).toBe(expiredBefore + 7 - 3)
+    expect(await countExpired('auth-rate-limits')).toBe(0)
+    expect(await countAll('auth-rate-limits')).toBe(allBefore - expiredBefore + 3)
   })
 })
