@@ -169,17 +169,24 @@ describe('createRevokeSessionsOnAccessChangeHook', () => {
     expect(h.store.users[0].sessions).toHaveLength(1)
   })
 
-  it('does nothing on create or when there is no session to revoke', async () => {
+  it('does nothing on create', async () => {
     const h = harness()
 
     await run(h, {
       doc: { id: 'user-1', email: 'new@example.com', sessions: [{ id: 's' }] },
       operation: 'create',
     })
-    await run(h, { doc: { id: 'user-1', email: 'x@example.com', role: 'admin' } })
-    await run(h, { doc: { id: 'user-1', email: 'y@example.com', role: 'admin', sessions: [] } })
 
     expect(h.store.users[0].sessions).toHaveLength(1)
+  })
+
+  it('revokes even when the updated doc does not expose `sessions` (change made by another user)', async () => {
+    const h = harness()
+
+    // Payload strips `sessions` from the doc unless the acting user is the owner.
+    await run(h, { doc: { id: 'user-1', email: 'member@example.com', role: 'viewer' } })
+
+    expect(h.store.users[0].sessions).toEqual([])
   })
 
   it('can be switched off', async () => {

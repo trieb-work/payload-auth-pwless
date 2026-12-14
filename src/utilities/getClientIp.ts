@@ -10,8 +10,9 @@ export interface ClientIpOptions {
   forwardedForIndex?: 'first' | 'last'
   /**
    * Headers consulted, in order of trust. Only headers that your edge or proxy
-   * overwrites are trustworthy. An empty array means "trust none" — the caller
-   * then falls back to a User-Agent bucket instead of a per-request one.
+   * overwrites are trustworthy. An empty array means "trust none" — no IP is
+   * resolved, and `getClientIdentifier` maps the request to the shared
+   * `ip:unknown` bucket (never to a client-chosen value such as the User-Agent).
    */
   headers?: string[]
 }
