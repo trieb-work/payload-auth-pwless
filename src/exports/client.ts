@@ -8,6 +8,9 @@ export { LoginForm } from '../components/LoginForm'
 export type { LoginFormCopy, LoginFormProps } from '../components/LoginForm'
 export { PasskeyManagementField } from '../components/PasskeyManagementField'
 export type { PasskeyManagementFieldProps } from '../components/PasskeyManagementField'
+export { PasswordLoginDisabled } from '../components/PasswordLoginDisabled'
+export { PasswordLoginDisabledView } from '../components/PasswordLoginDisabledView'
+export type { PasswordLoginDisabledViewProps } from '../components/PasswordLoginDisabledView'
 export {
   ApiError,
   authenticateWithPasskey,
