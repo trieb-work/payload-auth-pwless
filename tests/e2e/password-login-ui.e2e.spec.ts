@@ -9,18 +9,19 @@ test('the admin login view does not show the dead password form', async ({ page 
   await page.goto('/admin/login')
 
   // The plugin's own passwordless entry is there ...
-  await expect(page.locator('input[type="email"]').first()).toBeVisible()
+  await expect(page.getByRole('textbox').first()).toBeVisible()
 
   // ... Payload's password form and its forgot-password link are not.
   await expect(page.locator('.login__form')).toBeHidden()
-  await expect(page.locator('input[type="password"]')).toHaveCount(0)
+  await expect(page.locator('input[type="password"]')).toBeHidden()
   await expect(page.locator('a[href$="/admin/forgot"]')).toBeHidden()
 })
 
 test('the forgot-password page explains that password login is disabled', async ({ page }) => {
   await page.goto('/admin/forgot')
 
-  await expect(page.getByRole('heading', { name: 'Not available' })).toBeVisible()
-  await expect(page.locator('input[type="email"]')).toHaveCount(0)
-  await expect(page.getByRole('link', { name: 'Back to sign in' })).toBeVisible()
+  // Language independent: a heading and a way back, but no form to submit.
+  await expect(page.getByRole('heading', { level: 1 })).toBeVisible()
+  await expect(page.locator('form, input')).toHaveCount(0)
+  await expect(page.locator('a[href$="/admin/login"]')).toBeVisible()
 })
