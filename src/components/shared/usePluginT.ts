@@ -2,6 +2,8 @@
 
 import { useTranslation } from '@payloadcms/ui'
 
+import { builtInEnglish, toPayloadKey } from '../../i18n/toPayloadKey'
+
 /**
  * Thin wrapper around Payload's translation function.
  *
@@ -18,11 +20,21 @@ export function usePluginT(): PluginT {
   const { i18n } = useTranslation()
 
   return (key: string, variables?: Record<string, unknown>): string => {
+    // Payload's t() walks the translation tree on ':' only, so the plugin's
+    // 'group.key' paths must become 'group:key' before the lookup.
+    const path = toPayloadKey(key)
     const result = (i18n.t as unknown as (k: string, v?: Record<string, unknown>) => string)(
-      key,
+      path,
       variables,
     )
 
-    return typeof result === 'string' && result.length > 0 ? result : key
+    // A miss is not an empty string: Payload logs "key not found" and returns
+    // the lookup path itself. Fall back to the built-in English copy rather than
+    // rendering a raw key.
+    if (typeof result === 'string' && result.length > 0 && result !== path) {
+      return result
+    }
+
+    return builtInEnglish(key, variables) ?? key
   }
 }
