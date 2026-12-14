@@ -5,14 +5,14 @@ import { de } from '@payloadcms/translations/languages/de'
 import { en } from '@payloadcms/translations/languages/en'
 import { describe, expect, it, vi } from 'vitest'
 
-import { pluginTranslations } from '../../i18n/translations'
-import { authPlugin } from '../../plugin'
+import { pluginTranslations } from '../../i18n/translations.js'
+import { authPlugin } from '../../plugin.js'
 
 const state = vi.hoisted(() => ({ i18n: undefined as unknown }))
 
 vi.mock('@payloadcms/ui', () => ({ useTranslation: () => ({ i18n: state.i18n }) }))
 
-const { usePluginT } = await import('./usePluginT')
+const { usePluginT } = await import('./usePluginT.js')
 
 // `initI18n` memoizes per language and context (a different context gives a fresh
 // store), and Payload merges the app's translations into the language pack in

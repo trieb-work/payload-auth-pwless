@@ -1,4 +1,4 @@
-import { pluginTranslations } from './translations'
+import { pluginTranslations } from './translations.js'
 
 type Tree = { [key: string]: string | Tree }
 
