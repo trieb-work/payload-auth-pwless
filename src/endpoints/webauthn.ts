@@ -1,8 +1,4 @@
-import type {
-  AuthenticationResponseJSON,
-  AuthenticatorTransportFuture,
-  RegistrationResponseJSON,
-} from '@simplewebauthn/server'
+import type { AuthenticationResponseJSON, RegistrationResponseJSON } from '@simplewebauthn/server'
 import type { Endpoint, PayloadRequest } from 'payload'
 
 import {
@@ -14,73 +10,200 @@ import {
 
 import type { ResolvedAuthPluginOptions } from '../types'
 
-import { getClientIp } from '../utilities/getClientIp'
+import { CHALLENGE_COOKIE_NAME } from '../types'
+import {
+  authJson,
+  buildChallengeCookie,
+  buildExpiredChallengeCookie,
+  getRequestCookie,
+  isTrustedOrigin,
+} from '../utilities/cookies'
+import {
+  buildPasskeyAddedEmail,
+  resolveEmailConfig,
+  resolveEmailFrom,
+} from '../utilities/emailTemplates'
+import { getClientIdentifier, getClientIp } from '../utilities/getClientIp'
+import { isLoginAllowedForUser, resolveRequestLanguage } from '../utilities/loginGuard'
 import { asLoosePayload, type LooseDoc } from '../utilities/loosePayload'
-import { buildAuthCookieHeader, createSession } from '../utilities/session'
-import { signChallengeToken, verifyChallengeToken } from '../utilities/tokens'
+import { issuePayloadSession } from '../utilities/nativeSession'
+import { consumeRateLimit, rateLimitHeaders } from '../utilities/rateLimiter'
+import { consumeChallenge, createChallenge, deleteChallenge } from '../utilities/webauthnChallenges'
+import {
+  DEFAULT_PASSKEY_NAME,
+  fromBase64Url,
+  isExpectedPasskeyUserHandle,
+  isPasskeyCounterRegression,
+  sanitizePasskeyName,
+  toBase64Url,
+  toWebAuthnTransports,
+} from '../utilities/webauthnHelpers'
 import { resolveWebAuthnRP } from '../utilities/webauthnRP'
 
 /**
- * Returns true if the requesting user may view or manage credentials
- * for the given target user. Users can always manage their own credentials;
- * the `webauthn.canManageUser` option can extend this (e.g. for admin
- * support tooling).
+ * Every authentication failure returns this message, whether the credential is
+ * unknown, expired or signed incorrectly, so the endpoint cannot be used to
+ * discover which credentials or accounts exist.
+ */
+const AUTHENTICATION_FAILED = { error: 'Passkey authentication failed.' }
+
+interface CredentialDoc extends LooseDoc {
+  backedUp?: boolean
+  counter?: number
+  credentialID?: string
+  deviceName?: string
+  deviceType?: string
+  lastUsedAt?: string
+  publicKey?: string
+  transports?: unknown
+  user?: LooseDoc | number | string
+}
+
+/**
+ * Returns true when the requesting user may view or manage credentials for the
+ * given target user. Users can always manage their own credentials; the
+ * `webauthn.canManageUser` option can extend this (e.g. for admin support
+ * tooling).
  */
 function canManageCredentialsForUser(
   options: ResolvedAuthPluginOptions,
-  reqUser: PayloadRequest['user'],
+  reqUser: null | PayloadRequest['user'],
   targetUserId: string,
 ): boolean {
   if (!reqUser) {
     return false
   }
+
   if (String(reqUser.id) === String(targetUserId)) {
     return true
   }
+
   if (options.webauthn.canManageUser) {
     return options.webauthn.canManageUser(
       reqUser as unknown as Record<string, unknown>,
       targetUserId,
     )
   }
+
   return false
 }
 
 /**
  * Creates the WebAuthn/Passkey endpoints:
- * - POST /api/auth/webauthn/register-options     — generate registration options
- * - POST /api/auth/webauthn/register-verify      — verify registration response
- * - POST /api/auth/webauthn/has-credentials      — check if user has registered credentials
- * - GET  /api/auth/webauthn/credentials          — list current user's credentials
- * - DELETE /api/auth/webauthn/credentials/:id    — delete a credential
- * - POST /api/auth/webauthn/authenticate-options — generate authentication options
- * - POST /api/auth/webauthn/authenticate-verify  — verify authentication response
+ *
+ * Registration (all require a session, an allowed role and a trusted origin):
+ * - POST   /api/auth/webauthn/register-options
+ * - POST   /api/auth/webauthn/register-verify
+ * - POST   /api/auth/webauthn/has-credentials
+ * - GET    /api/auth/webauthn/credentials
+ * - PATCH  /api/auth/webauthn/credentials/:id
+ * - DELETE /api/auth/webauthn/credentials/:id
+ *
+ * Login (public, usernameless, rate limited):
+ * - POST /api/auth/webauthn/authenticate-options
+ * - POST /api/auth/webauthn/authenticate-verify
  */
 export function createWebAuthnEndpoints(
   options: ResolvedAuthPluginOptions,
   webauthnSlug: string,
 ): Endpoint[] {
+  const originAllowlist = [...options.allowedOrigins, options.serverURL]
+
+  function challengeCookie(id: number | string): string {
+    return buildChallengeCookie({
+      id,
+      maxAgeSeconds: options.challengeTtlSeconds,
+      secure: options.cookieSecure,
+    })
+  }
+
+  function consumedCookie(): string {
+    return buildExpiredChallengeCookie(options.cookieSecure)
+  }
+
+  async function countCredentialsForUser(
+    payload: PayloadRequest['payload'],
+    userId: number | string,
+  ): Promise<number> {
+    const result = await asLoosePayload(payload).count({
+      collection: webauthnSlug,
+      where: { user: { equals: userId } },
+    })
+
+    return result.totalDocs
+  }
+
   return [
-    // === Registration Options ===
+    // === Registration Options (authenticated) ===
     {
       handler: async (req: PayloadRequest) => {
         const { payload, user } = req
 
         if (!user) {
-          return Response.json({ error: 'Authentication required' }, { status: 401 })
+          return authJson({ error: 'Authentication required' }, { status: 401 })
+        }
+
+        if (!isTrustedOrigin(req, originAllowlist)) {
+          return authJson({ error: 'Untrusted origin' }, { status: 403 })
+        }
+
+        const userId = String(user.id)
+
+        const registerLimit = await consumeRateLimit({
+          collection: options.rateLimitSlug,
+          identifier: `passkey:register:${userId}`,
+          max: options.rateLimit.passkeyRegisterPerUser.max,
+          payload,
+          req,
+          windowSeconds: options.rateLimit.passkeyRegisterPerUser.windowSeconds,
+        })
+
+        if (options.rateLimit.enabled && !registerLimit.allowed) {
+          return authJson(
+            { error: 'Too many requests. Please try again later.' },
+            { headers: rateLimitHeaders(registerLimit), status: 429 },
+          )
         }
 
         try {
-          // Get existing credentials for this user
+          const freshUser = await asLoosePayload(payload).findByID({
+            id: userId,
+            collection: options.usersSlug,
+            depth: 0,
+          })
+
+          // Only existing users with an allowed role may add a passkey.
+          const access = isLoginAllowedForUser({
+            email: String(freshUser.email),
+            options,
+            user: freshUser as unknown as Record<string, unknown>,
+          })
+
+          if (!access.allowed) {
+            payload.logger.warn(
+              { reason: access.reason, userId },
+              'Passkey registration denied by access rules',
+            )
+            return authJson({ error: 'Not allowed to register a passkey.' }, { status: 403 })
+          }
+
           const existing = await asLoosePayload(payload).find({
             collection: webauthnSlug,
             depth: 0,
-            where: { user: { equals: user.id } },
+            limit: options.webauthn.maxPerUser + 1,
+            where: { user: { equals: userId } },
           })
 
+          if (existing.docs.length >= options.webauthn.maxPerUser) {
+            return authJson(
+              { error: `Maximum of ${options.webauthn.maxPerUser} passkeys reached.` },
+              { status: 409 },
+            )
+          }
+
           const excludeCredentials = existing.docs.map((cred) => ({
-            id: cred.credentialID as string,
-            transports: (cred.transports as AuthenticatorTransportFuture[]) || [],
+            id: String((cred as CredentialDoc).credentialID),
+            transports: toWebAuthnTransports((cred as CredentialDoc).transports) ?? [],
           }))
 
           const { rpID } = resolveWebAuthnRP(req, options)
@@ -88,214 +211,346 @@ export function createWebAuthnEndpoints(
           const registrationOptions = await generateRegistrationOptions({
             attestationType: 'none',
             authenticatorSelection: {
-              residentKey: 'preferred',
-              userVerification: 'preferred',
+              // Discoverable credentials are what makes usernameless login
+              // possible later on.
+              requireResidentKey: true,
+              residentKey: 'required',
+              userVerification: options.webauthn.userVerification,
             },
             excludeCredentials,
             rpID,
             rpName: options.rpName,
-            userDisplayName: String((user.name as string | undefined) || user.email),
-            userName: String(user.email),
+            userDisplayName: String((freshUser.name as string | undefined) || freshUser.email),
+            // The user handle is the encoded Payload user id, which lets the
+            // login flow verify that the credential belongs to the account it
+            // resolved from the credential document.
+            userID: new TextEncoder().encode(userId),
+            userName: String(freshUser.email),
           })
 
-          // Store challenge in a signed JWT (stateless)
-          const challengeToken = await signChallengeToken(
-            registrationOptions.challenge,
-            String(user.id),
+          const challenge = await createChallenge({
+            type: 'registration',
+            challenge: registrationOptions.challenge,
+            collection: options.challengesSlug,
+            payload,
+            req,
+            ttlSeconds: options.challengeTtlSeconds,
+            userId,
+          })
+
+          return authJson(
+            { options: registrationOptions },
+            { cookies: [challengeCookie(challenge.id)] },
           )
-
-          return Response.json({
-            challengeToken,
-            options: registrationOptions,
-          })
         } catch (error) {
           payload.logger.error({ err: error }, 'WebAuthn registration options failed')
-          return Response.json({ error: 'Failed to generate options' }, { status: 500 })
+          return authJson({ error: 'Failed to generate options' }, { status: 500 })
         }
       },
       method: 'post',
       path: '/auth/webauthn/register-options',
     },
 
-    // === Registration Verification ===
+    // === Registration Verification (authenticated) ===
     {
       handler: async (req: PayloadRequest) => {
         const { payload, user } = req
 
         if (!user) {
-          return Response.json({ error: 'Authentication required' }, { status: 401 })
+          return authJson({ error: 'Authentication required' }, { status: 401 })
         }
 
-        let body: {
-          challengeToken?: string
-          deviceName?: string
-          response?: RegistrationResponseJSON
+        if (!isTrustedOrigin(req, originAllowlist)) {
+          return authJson({ error: 'Untrusted origin' }, { status: 403 })
         }
+
+        let body: { deviceName?: unknown; response?: RegistrationResponseJSON }
         try {
-          body = await req.json!()
+          body = (await req.json!()) as typeof body
         } catch {
-          return Response.json({ error: 'Invalid request body' }, { status: 400 })
+          return authJson({ error: 'Invalid request body' }, { status: 400 })
         }
 
-        const { challengeToken, deviceName, response: attestation } = body
+        const attestation = body?.response
+        const challengeId = getRequestCookie(req, CHALLENGE_COOKIE_NAME)
 
-        if (!attestation || !challengeToken) {
-          return Response.json(
-            { error: 'Response and challengeToken are required' },
-            { status: 400 },
+        if (!attestation || !challengeId) {
+          return authJson({ error: 'Ceremony is missing or expired.' }, { status: 400 })
+        }
+
+        const userId = String(user.id)
+
+        // Consume first: a challenge is single-use even when the attestation
+        // later fails verification.
+        const challenge = await consumeChallenge({
+          id: challengeId,
+          type: 'registration',
+          collection: options.challengesSlug,
+          payload,
+          req,
+          userId,
+        })
+
+        if (!challenge) {
+          payload.logger.warn({ userId }, 'WebAuthn registration rejected: unknown/used challenge')
+          return authJson(
+            { error: 'Ceremony is missing or expired.' },
+            { cookies: [consumedCookie()], status: 400 },
           )
         }
 
         try {
-          // Verify the challenge token
-          const { challenge, userId } = await verifyChallengeToken(challengeToken)
-
-          if (userId !== String(user.id)) {
-            return Response.json({ error: 'Challenge user mismatch' }, { status: 403 })
-          }
-
           const { origin, rpID } = resolveWebAuthnRP(req, options)
 
           const verification = await verifyRegistrationResponse({
-            expectedChallenge: challenge,
+            expectedChallenge: challenge.challenge,
             expectedOrigin: origin,
             expectedRPID: rpID,
+            requireUserVerification: options.webauthn.userVerification === 'required',
             response: attestation,
           })
 
           if (!verification.verified || !verification.registrationInfo) {
-            return Response.json({ error: 'Verification failed' }, { status: 400 })
+            return authJson(
+              { error: 'Verification failed' },
+              { cookies: [consumedCookie()], status: 400 },
+            )
           }
 
-          const { credential } = verification.registrationInfo
+          const { credential, credentialBackedUp, credentialDeviceType } =
+            verification.registrationInfo
 
-          // Store the credential
+          const credentialCount = await countCredentialsForUser(payload, userId)
+
+          if (credentialCount >= options.webauthn.maxPerUser) {
+            return authJson(
+              { error: `Maximum of ${options.webauthn.maxPerUser} passkeys reached.` },
+              { cookies: [consumedCookie()], status: 409 },
+            )
+          }
+
+          const deviceName = sanitizePasskeyName(body.deviceName, DEFAULT_PASSKEY_NAME)
+
+          // The credential is bound to the *authenticated session user*. A
+          // `userId` in the request body is deliberately ignored: trusting it
+          // is what allowed attaching a passkey to a foreign account.
           await asLoosePayload(payload).create({
             collection: webauthnSlug,
             data: {
+              backedUp: credentialBackedUp,
               counter: credential.counter,
               credentialID: credential.id,
-              deviceName: deviceName || 'Unnamed Device',
+              deviceName,
+              deviceType: credentialDeviceType,
               lastUsedAt: new Date().toISOString(),
-              publicKey: Buffer.from(credential.publicKey).toString('base64url'),
-              transports: attestation.response.transports || [],
-              user: user.id,
+              publicKey: toBase64Url(credential.publicKey),
+              transports: credential.transports ?? attestation.response.transports ?? [],
+              user: userId,
             },
           })
 
-          payload.logger.info(
-            { credentialID: credential.id, userId: user.id },
-            'WebAuthn credential registered',
-          )
+          payload.logger.info({ credentialID: credential.id, userId }, 'Passkey registered')
 
-          return Response.json({ verified: true })
+          if (options.email.notifyOnPasskeyAdded !== false) {
+            try {
+              const freshUser = await asLoosePayload(payload).findByID({
+                id: userId,
+                collection: options.usersSlug,
+                depth: 0,
+              })
+
+              const emailConfig = resolveEmailConfig(options, undefined)
+              const language = resolveRequestLanguage(req, emailConfig.branding?.locale)
+              const { html, subject, text } = buildPasskeyAddedEmail(options, {
+                deviceName,
+                language,
+              })
+
+              await payload.sendEmail({
+                from: resolveEmailFrom(emailConfig),
+                html,
+                subject,
+                text,
+                to: String(freshUser.email),
+              })
+            } catch (error) {
+              // A failed notification must never fail the registration itself.
+              payload.logger.error({ err: error, userId }, 'Passkey notification email failed')
+            }
+          }
+
+          return authJson({ verified: true }, { cookies: [consumedCookie()] })
         } catch (error) {
-          payload.logger.error({ err: error }, 'WebAuthn registration verification failed')
-          return Response.json({ error: 'Verification failed' }, { status: 400 })
+          payload.logger.error({ err: error, userId }, 'WebAuthn registration verification failed')
+          return authJson(
+            { error: 'Verification failed' },
+            { cookies: [consumedCookie()], status: 400 },
+          )
         }
       },
       method: 'post',
       path: '/auth/webauthn/register-verify',
     },
 
-    // === Has Credentials ===
+    // === Has Credentials (authenticated) ===
     {
       handler: async (req: PayloadRequest) => {
         const { payload, user } = req
 
         if (!user) {
-          return Response.json({ error: 'Authentication required' }, { status: 401 })
+          return authJson({ error: 'Authentication required' }, { status: 401 })
         }
 
         try {
-          const existing = await asLoosePayload(payload).find({
-            collection: webauthnSlug,
-            depth: 0,
-            limit: 1,
-            where: { user: { equals: user.id } },
-          })
-
-          return Response.json({ hasPasskey: existing.docs.length > 0 })
+          const total = await countCredentialsForUser(payload, String(user.id))
+          return authJson({ hasPasskey: total > 0 })
         } catch (error) {
           payload.logger.error({ err: error }, 'WebAuthn has-credentials check failed')
-          return Response.json({ error: 'Check failed' }, { status: 500 })
+          return authJson({ error: 'Check failed' }, { status: 500 })
         }
       },
       method: 'post',
       path: '/auth/webauthn/has-credentials',
     },
 
-    // === List Credentials ===
+    // === List Credentials (authenticated) ===
     {
       handler: async (req: PayloadRequest) => {
         const { payload, user } = req
 
         if (!user) {
-          return Response.json({ error: 'Authentication required' }, { status: 401 })
+          return authJson({ error: 'Authentication required' }, { status: 401 })
         }
 
         try {
-          // Allow privileged users to list credentials for another user via ?userId=
           const url = new URL(req.url || '/', options.serverURL)
           const targetUserId = url.searchParams.get('userId') || String(user.id)
 
           if (!canManageCredentialsForUser(options, user, targetUserId)) {
-            return Response.json({ error: 'Unauthorized' }, { status: 403 })
+            return authJson({ error: 'Unauthorized' }, { status: 403 })
           }
 
           const result = await asLoosePayload(payload).find({
             collection: webauthnSlug,
             depth: 0,
+            limit: options.webauthn.maxPerUser,
             where: { user: { equals: targetUserId } },
           })
 
-          const credentials = result.docs.map((doc) => ({
+          // Only metadata leaves the server — never the public key or the
+          // credential id.
+          const credentials = (result.docs as CredentialDoc[]).map((doc) => ({
             id: doc.id,
+            backedUp: Boolean(doc.backedUp),
             createdAt: doc.createdAt,
-            deviceName: doc.deviceName,
+            deviceName: doc.deviceName ?? DEFAULT_PASSKEY_NAME,
+            deviceType: doc.deviceType,
             lastUsedAt: doc.lastUsedAt,
-            transports: doc.transports,
           }))
 
-          return Response.json({ credentials })
+          return authJson({ credentials })
         } catch (error) {
           payload.logger.error({ err: error }, 'WebAuthn credentials list failed')
-          return Response.json({ error: 'Failed to list credentials' }, { status: 500 })
+          return authJson({ error: 'Failed to list credentials' }, { status: 500 })
         }
       },
       method: 'get',
       path: '/auth/webauthn/credentials',
     },
 
-    // === Delete Credential ===
+    // === Rename Credential (authenticated, owner only) ===
     {
       handler: async (req: PayloadRequest) => {
         const { payload, user } = req
 
         if (!user) {
-          return Response.json({ error: 'Authentication required' }, { status: 401 })
+          return authJson({ error: 'Authentication required' }, { status: 401 })
+        }
+
+        if (!isTrustedOrigin(req, originAllowlist)) {
+          return authJson({ error: 'Untrusted origin' }, { status: 403 })
         }
 
         const id = req.routeParams?.id
         if (!id) {
-          return Response.json({ error: 'Credential ID is required' }, { status: 400 })
+          return authJson({ error: 'Credential ID is required' }, { status: 400 })
+        }
+
+        let body: { deviceName?: unknown }
+        try {
+          body = (await req.json!()) as typeof body
+        } catch {
+          return authJson({ error: 'Invalid request body' }, { status: 400 })
         }
 
         try {
-          // Verify the credential belongs to the current user (or a privileged
-          // user) before deleting
-          const existing = await asLoosePayload(payload).findByID({
+          const existing = (await asLoosePayload(payload).findByID({
             id: id as string,
             collection: webauthnSlug,
             depth: 0,
-          })
+          })) as CredentialDoc
 
-          if (!existing) {
-            return Response.json({ error: 'Credential not found' }, { status: 404 })
+          const ownerId =
+            typeof existing.user === 'object' && existing.user !== null ?
+              String(existing.user.id)
+            : String(existing.user)
+
+          if (!canManageCredentialsForUser(options, user, ownerId)) {
+            return authJson({ error: 'Unauthorized' }, { status: 403 })
           }
 
-          if (!canManageCredentialsForUser(options, user, String(existing.user))) {
-            return Response.json({ error: 'Unauthorized' }, { status: 403 })
+          const deviceName = sanitizePasskeyName(body.deviceName, DEFAULT_PASSKEY_NAME)
+
+          await asLoosePayload(payload).update({
+            id: id as string,
+            collection: webauthnSlug,
+            data: { deviceName },
+          })
+
+          payload.logger.info({ credentialId: id, userId: user.id }, 'Passkey renamed')
+
+          return authJson({ deviceName, renamed: true })
+        } catch (error) {
+          payload.logger.error({ err: error }, 'WebAuthn credential rename failed')
+          return authJson({ error: 'Failed to rename credential' }, { status: 500 })
+        }
+      },
+      method: 'patch',
+      path: '/auth/webauthn/credentials/:id',
+    },
+
+    // === Delete Credential (authenticated, owner only) ===
+    {
+      handler: async (req: PayloadRequest) => {
+        const { payload, user } = req
+
+        if (!user) {
+          return authJson({ error: 'Authentication required' }, { status: 401 })
+        }
+
+        if (!isTrustedOrigin(req, originAllowlist)) {
+          return authJson({ error: 'Untrusted origin' }, { status: 403 })
+        }
+
+        const id = req.routeParams?.id
+        if (!id) {
+          return authJson({ error: 'Credential ID is required' }, { status: 400 })
+        }
+
+        try {
+          const existing = (await asLoosePayload(payload).findByID({
+            id: id as string,
+            collection: webauthnSlug,
+            depth: 0,
+          })) as CredentialDoc
+
+          const ownerId =
+            typeof existing.user === 'object' && existing.user !== null ?
+              String(existing.user.id)
+            : String(existing.user)
+
+          if (!canManageCredentialsForUser(options, user, ownerId)) {
+            return authJson({ error: 'Unauthorized' }, { status: 403 })
           }
 
           await asLoosePayload(payload).delete({
@@ -303,112 +558,118 @@ export function createWebAuthnEndpoints(
             collection: webauthnSlug,
           })
 
-          payload.logger.info({ credentialId: id, userId: user.id }, 'WebAuthn credential deleted')
+          payload.logger.info({ credentialId: id, userId: user.id }, 'Passkey deleted')
 
-          return Response.json({ deleted: true })
+          return authJson({ deleted: true })
         } catch (error) {
           payload.logger.error({ err: error }, 'WebAuthn credential delete failed')
-          return Response.json({ error: 'Failed to delete credential' }, { status: 500 })
+          return authJson({ error: 'Failed to delete credential' }, { status: 500 })
         }
       },
       method: 'delete',
       path: '/auth/webauthn/credentials/:id',
     },
 
-    // === Authentication Options ===
+    // === Authentication Options (public, usernameless) ===
     {
       handler: async (req: PayloadRequest) => {
         const { payload } = req
 
-        let body: { email?: string }
-        try {
-          body = await req.json!()
-        } catch {
-          body = {}
+        const optionsLimit = await consumeRateLimit({
+          collection: options.rateLimitSlug,
+          identifier: `passkey:options:${getClientIdentifier(req)}`,
+          max: options.rateLimit.passkeyOptionsPerIp.max,
+          payload,
+          req,
+          windowSeconds: options.rateLimit.passkeyOptionsPerIp.windowSeconds,
+        })
+
+        if (options.rateLimit.enabled && !optionsLimit.allowed) {
+          return authJson(
+            { error: 'Too many requests. Please try again later.' },
+            { headers: rateLimitHeaders(optionsLimit), status: 429 },
+          )
         }
 
         try {
-          let allowCredentials:
-            Array<{ id: string; transports?: AuthenticatorTransportFuture[] }> | undefined
-          let userId: string | undefined
-
-          // If email is provided, scope to that user's credentials
-          if (body.email) {
-            const userResult = await asLoosePayload(payload).find({
-              collection: options.usersSlug,
-              depth: 0,
-              limit: 1,
-              where: { email: { equals: body.email } },
-            })
-
-            const user = userResult.docs[0]
-            if (user) {
-              userId = String(user.id)
-              const credentials = await asLoosePayload(payload).find({
-                collection: webauthnSlug,
-                depth: 0,
-                where: { user: { equals: user.id } },
-              })
-
-              allowCredentials = credentials.docs.map((cred) => ({
-                id: cred.credentialID as string,
-                transports: (cred.transports as AuthenticatorTransportFuture[]) || [],
-              }))
-            }
-          }
-
           const { rpID } = resolveWebAuthnRP(req, options)
 
+          // No email and no allowCredentials on purpose: the browser offers the
+          // discoverable passkeys it already holds for this RP. Taking an email
+          // here would turn the endpoint into an account enumeration oracle.
           const authOptions = await generateAuthenticationOptions({
-            allowCredentials,
             rpID,
-            userVerification: 'preferred',
+            userVerification: options.webauthn.userVerification,
           })
 
-          const challengeToken = await signChallengeToken(authOptions.challenge, userId)
-
-          return Response.json({
-            challengeToken,
-            options: authOptions,
+          const challenge = await createChallenge({
+            type: 'authentication',
+            challenge: authOptions.challenge,
+            collection: options.challengesSlug,
+            payload,
+            req,
+            ttlSeconds: options.challengeTtlSeconds,
           })
+
+          return authJson({ options: authOptions }, { cookies: [challengeCookie(challenge.id)] })
         } catch (error) {
           payload.logger.error({ err: error }, 'WebAuthn authentication options failed')
-          return Response.json({ error: 'Failed to generate options' }, { status: 500 })
+          return authJson({ error: 'Failed to generate options' }, { status: 500 })
         }
       },
       method: 'post',
       path: '/auth/webauthn/authenticate-options',
     },
 
-    // === Authentication Verification ===
+    // === Authentication Verification (public) ===
     {
       handler: async (req: PayloadRequest) => {
         const { payload } = req
 
-        let body: {
-          challengeToken?: string
-          response?: AuthenticationResponseJSON
-        }
-        try {
-          body = await req.json!()
-        } catch {
-          return Response.json({ error: 'Invalid request body' }, { status: 400 })
-        }
+        const verifyLimit = await consumeRateLimit({
+          collection: options.rateLimitSlug,
+          identifier: `passkey:verify:${getClientIdentifier(req)}`,
+          max: options.rateLimit.passkeyAuthenticatePerIp.max,
+          payload,
+          req,
+          windowSeconds: options.rateLimit.passkeyAuthenticatePerIp.windowSeconds,
+        })
 
-        const { challengeToken, response: assertion } = body
-
-        if (!assertion || !challengeToken) {
-          return Response.json(
-            { error: 'Response and challengeToken are required' },
-            { status: 400 },
+        if (options.rateLimit.enabled && !verifyLimit.allowed) {
+          return authJson(
+            { error: 'Too many requests. Please try again later.' },
+            { headers: rateLimitHeaders(verifyLimit), status: 429 },
           )
         }
 
+        let body: { response?: AuthenticationResponseJSON }
         try {
-          // Verify the challenge token
-          const { challenge } = await verifyChallengeToken(challengeToken)
+          body = (await req.json!()) as typeof body
+        } catch {
+          return authJson({ error: 'Invalid request body' }, { status: 400 })
+        }
 
-          // Find the credential
+        const assertion = body?.response
+        const challengeId = getRequestCookie(req, CHALLENGE_COOKIE_NAME)
+
+        if (!assertion || !challengeId) {
+          return authJson(AUTHENTICATION_FAILED, { status: 401 })
+        }
+
+        const challenge = await consumeChallenge({
+          id: challengeId,
+          type: 'authentication',
+          collection: options.challengesSlug,
+          payload,
+          req,
+        })
+
+        if (!challenge) {
+          payload.logger.warn('WebAuthn authentication rejected: unknown/used challenge')
+          return authJson(AUTHENTICATION_FAILED, { cookies: [consumedCookie()], status: 401 })
+        }
+
+        try {
           const credResult = await asLoosePayload(payload).find({
             collection: webauthnSlug,
             depth: 1,
@@ -416,112 +677,125 @@ export function createWebAuthnEndpoints(
             where: { credentialID: { equals: assertion.id } },
           })
 
-          const credDoc = credResult.docs[0]
+          const credDoc = credResult.docs[0] as CredentialDoc | undefined
+
           if (!credDoc) {
-            return Response.json({ error: 'Credential not found' }, { status: 404 })
+            payload.logger.warn({ credentialID: assertion.id }, 'Unknown passkey presented')
+            return authJson(AUTHENTICATION_FAILED, { cookies: [consumedCookie()], status: 401 })
           }
 
-          const publicKeyBytes = Buffer.from(credDoc.publicKey as string, 'base64url')
-
-          const { origin: authVerifyOrigin, rpID: authVerifyRpID } = resolveWebAuthnRP(req, options)
+          const { origin, rpID } = resolveWebAuthnRP(req, options)
+          const storedCounter = Number(credDoc.counter ?? 0)
 
           const verification = await verifyAuthenticationResponse({
             credential: {
-              id: credDoc.credentialID as string,
-              counter: (credDoc.counter as number) || 0,
-              publicKey: new Uint8Array(publicKeyBytes),
-              transports: (credDoc.transports as AuthenticatorTransportFuture[]) || [],
+              id: String(credDoc.credentialID),
+              counter: storedCounter,
+              publicKey: fromBase64Url(String(credDoc.publicKey)),
+              transports: toWebAuthnTransports(credDoc.transports) ?? [],
             },
-            expectedChallenge: challenge,
-            expectedOrigin: authVerifyOrigin,
-            expectedRPID: authVerifyRpID,
+            expectedChallenge: challenge.challenge,
+            expectedOrigin: origin,
+            expectedRPID: rpID,
+            requireUserVerification: options.webauthn.userVerification === 'required',
             response: assertion,
           })
 
           if (!verification.verified) {
-            return Response.json({ error: 'Authentication failed' }, { status: 401 })
+            return authJson(AUTHENTICATION_FAILED, { cookies: [consumedCookie()], status: 401 })
           }
 
-          // Update credential counter and last used
+          // The credential document decides who is logging in — never a value
+          // from the request body.
+          const owner =
+            typeof credDoc.user === 'object' && credDoc.user !== null ?
+              credDoc.user
+            : await asLoosePayload(payload).findByID({
+                id: String(credDoc.user),
+                collection: options.usersSlug,
+                depth: 1,
+              })
+
+          const ownerId = String(owner.id)
+
+          // The user handle in the assertion must match the credential owner,
+          // which also catches credentials that were moved between accounts.
+          const presentedUserHandle = assertion.response?.userHandle
+
+          if (
+            presentedUserHandle !== undefined &&
+            !isExpectedPasskeyUserHandle(presentedUserHandle, ownerId)
+          ) {
+            payload.logger.warn({ ownerId }, 'Passkey user handle mismatch rejected')
+            return authJson(AUTHENTICATION_FAILED, { cookies: [consumedCookie()], status: 401 })
+          }
+
+          const { credentialBackedUp, credentialDeviceType, newCounter } =
+            verification.authenticationInfo
+
+          // A non-increasing counter indicates a cloned authenticator.
+          if (isPasskeyCounterRegression(storedCounter, newCounter)) {
+            payload.logger.warn(
+              { credentialId: credDoc.id, newCounter, storedCounter },
+              'Passkey counter regression rejected',
+            )
+            return authJson(AUTHENTICATION_FAILED, { cookies: [consumedCookie()], status: 401 })
+          }
+
+          // Access rules apply to passkey logins too: the passkey may belong to
+          // a user who lost the role that granted access.
+          const access = isLoginAllowedForUser({
+            email: String(owner.email),
+            options,
+            user: owner as unknown as Record<string, unknown>,
+          })
+
+          if (!access.allowed) {
+            payload.logger.warn(
+              { ownerId, reason: access.reason },
+              'Passkey login denied by access rules',
+            )
+            return authJson(AUTHENTICATION_FAILED, { cookies: [consumedCookie()], status: 401 })
+          }
+
           await asLoosePayload(payload).update({
             id: credDoc.id,
             collection: webauthnSlug,
             data: {
-              counter: verification.authenticationInfo.newCounter,
+              backedUp: credentialBackedUp,
+              counter: newCounter,
+              deviceType: credentialDeviceType,
               lastUsedAt: new Date().toISOString(),
             },
           })
 
-          // Get the user (credDoc.user is populated at depth:1)
-          const user = (
-            typeof credDoc.user === 'object' && credDoc.user !== null ?
-              credDoc.user
-            : await asLoosePayload(payload).findByID({
-                id: credDoc.user as string,
-                collection: options.usersSlug,
-              })) as LooseDoc
-
-          // Create session and return tokens
-          const session = await createSession({
-            clientIp: getClientIp(req),
+          const session = await issuePayloadSession({
             payload,
-            sessionsSlug: options.sessionsSlug,
-            tokenConfig: options.tokens,
-            user: {
-              id: String(user.id),
-              applicationContext: user.applicationContext as null | string | undefined,
-              email: user.email as string,
-            },
-            userAgent: req.headers?.get?.('user-agent') || undefined,
+            req,
+            userId: ownerId,
             usersSlug: options.usersSlug,
           })
 
-          // Update last login
-          await asLoosePayload(payload).update({
-            id: String(user.id),
-            collection: options.usersSlug,
-            context: { skipHooks: true },
-            data: {
-              lastLoginAt: new Date().toISOString(),
-              lastLoginIp: getClientIp(req),
-            },
-          })
-
-          const headers = new Headers({ 'Content-Type': 'application/json' })
-          headers.append(
-            'Set-Cookie',
-            buildAuthCookieHeader(
-              'payload-token',
-              session.accessToken,
-              options.tokens.accessTokenLifetime,
-              options.cookieSecure,
-            ),
-          )
-          headers.append(
-            'Set-Cookie',
-            buildAuthCookieHeader(
-              'refresh-token',
-              session.refreshToken,
-              Math.floor((session.expiresAt.getTime() - Date.now()) / 1000),
-              options.cookieSecure,
-            ),
-          )
-
           const needsOnboarding =
             options.enableOnboarding &&
-            (!user.firstName || !user.lastName || !user.onboardingComplete)
+            (!owner.firstName || !owner.lastName || !owner.onboardingComplete)
 
-          return new Response(
-            JSON.stringify({
+          payload.logger.info(
+            { clientIp: getClientIp(req), userId: ownerId },
+            'Passkey login successful',
+          )
+
+          return authJson(
+            {
               needsOnboarding,
-              user: { id: String(user.id), email: user.email },
+              user: { id: ownerId, email: owner.email },
               verified: true,
-            }),
-            { headers, status: 200 },
+            },
+            { cookies: [session.cookie, consumedCookie()], status: 200 },
           )
         } catch (error) {
-          payload.logger.error({ err: error }, 'WebAuthn authentication verification failed')
-          return Response.json({ error: 'Authentication failed' }, { status: 401 })
+          payload.logger.warn({ err: error }, 'WebAuthn authentication verification failed')
+          return authJson(AUTHENTICATION_FAILED, { cookies: [consumedCookie()], status: 401 })
         }
       },
       method: 'post',
@@ -529,3 +803,6 @@ export function createWebAuthnEndpoints(
     },
   ]
 }
+
+/** Re-exported for tests and for apps that clean up abandoned ceremonies. */
+export { deleteChallenge }

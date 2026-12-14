@@ -89,6 +89,7 @@
     ]
   },
   "dependencies": {
+    "@payloadcms/translations": "^3.0.0",
     "@simplewebauthn/browser": "^13.1.1",
     "@simplewebauthn/server": "^13.1.1",
     "jose": "^6.0.10"

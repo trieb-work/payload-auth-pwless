@@ -1,48 +1,86 @@
-import type { Endpoint, PayloadRequest } from 'payload'
+import type { Endpoint, Payload, PayloadRequest } from 'payload'
+
+import { logoutOperation } from 'payload'
+import { generateExpiredPayloadCookie } from 'payload/shared'
 
 import type { ResolvedAuthPluginOptions } from '../types'
 
-import {
-  buildClearCookieHeader,
-  invalidateAllUserSessions,
-  invalidateSession,
-} from '../utilities/session'
+import { asCollectionSlug } from '../utilities/collectionSlug'
+import { authJson } from '../utilities/cookies'
+import { getClientIdentifier, getClientIp } from '../utilities/getClientIp'
+import { revokeAllPayloadSessions } from '../utilities/nativeSession'
+import { consumeRateLimit, rateLimitHeaders } from '../utilities/rateLimiter'
+
+/** Legacy cookie name from v0.2.0, cleared so upgrades lose it cleanly. */
+const LEGACY_REFRESH_COOKIE = 'refresh-token'
 
 /**
  * Creates the logout endpoints:
- * - POST /api/auth/logout         — logs out the current session
- * - POST /api/auth/logout-all     — logs out all sessions for the user
+ * - POST /api/auth/logout     — ends the current session
+ * - POST /api/auth/logout-all — ends every session of the user
+ *
+ * Both work on Payload's native session model: the `sid` is removed from the
+ * user's `sessions` array, which invalidates the JWT everywhere it is presented,
+ * and the `payload-token` cookie is expired with Payload's own helper so the
+ * attributes match the cookie that was set.
  */
 export function createLogoutEndpoints(options: ResolvedAuthPluginOptions): Endpoint[] {
+  function expiredPayloadCookie(payload: Payload): string {
+    const collection = payload.collections[asCollectionSlug(options.usersSlug)]
+
+    return generateExpiredPayloadCookie({
+      collectionAuthConfig:
+        collection?.config.auth ?? ({ cookies: { secure: options.cookieSecure } } as never),
+      cookiePrefix: payload.config.cookiePrefix,
+      returnCookieAsObject: false,
+    }) as unknown as string
+  }
+
+  function expiredLegacyCookie(): string {
+    const secure = options.cookieSecure ? 'Secure; ' : ''
+    return `${LEGACY_REFRESH_COOKIE}=; HttpOnly; ${secure}SameSite=Lax; Path=/; Max-Age=0`
+  }
+
   return [
     {
       handler: async (req: PayloadRequest) => {
         const { payload } = req
 
-        const refreshToken =
-          req.headers?.get?.('cookie')?.match(/refresh-token=([^;]+)/)?.[1] || undefined
+        const limit = await consumeRateLimit({
+          collection: options.rateLimitSlug,
+          identifier: `logout:${getClientIdentifier(req)}`,
+          max: 30,
+          payload,
+          req,
+          windowSeconds: 60,
+        })
+
+        if (options.rateLimit.enabled && !limit.allowed) {
+          return authJson(
+            { error: 'Too many requests. Please try again later.' },
+            { headers: rateLimitHeaders(limit), status: 429 },
+          )
+        }
 
         try {
-          // Invalidate the session in DB
-          if (refreshToken) {
-            await invalidateSession(payload, refreshToken, options.sessionsSlug)
+          const collection = payload.collections[asCollectionSlug(options.usersSlug)]
+
+          if (collection?.config.auth && req.user) {
+            await logoutOperation({ collection, req } as never)
           }
 
-          // Clear cookies
-          const headers = new Headers({ 'Content-Type': 'application/json' })
-          headers.append(
-            'Set-Cookie',
-            buildClearCookieHeader('payload-token', options.cookieSecure),
-          )
-          headers.append(
-            'Set-Cookie',
-            buildClearCookieHeader('refresh-token', options.cookieSecure),
+          payload.logger.info(
+            { clientIp: getClientIp(req), userId: req.user?.id },
+            'User logged out',
           )
 
-          return new Response(JSON.stringify({ success: true }), { headers, status: 200 })
+          return authJson(
+            { success: true },
+            { cookies: [expiredPayloadCookie(payload), expiredLegacyCookie()] },
+          )
         } catch (error) {
           payload.logger.error({ err: error }, 'Logout failed')
-          return Response.json({ error: 'Logout failed' }, { status: 500 })
+          return authJson({ error: 'Logout failed' }, { status: 500 })
         }
       },
       method: 'post',
@@ -53,26 +91,26 @@ export function createLogoutEndpoints(options: ResolvedAuthPluginOptions): Endpo
         const { payload, user } = req
 
         if (!user) {
-          return Response.json({ error: 'Authentication required' }, { status: 401 })
+          return authJson({ error: 'Authentication required' }, { status: 401 })
         }
 
         try {
-          await invalidateAllUserSessions(payload, String(user.id), options.sessionsSlug)
+          await revokeAllPayloadSessions({
+            payload,
+            req,
+            userId: user.id,
+            usersSlug: options.usersSlug,
+          })
 
-          const headers = new Headers({ 'Content-Type': 'application/json' })
-          headers.append(
-            'Set-Cookie',
-            buildClearCookieHeader('payload-token', options.cookieSecure),
-          )
-          headers.append(
-            'Set-Cookie',
-            buildClearCookieHeader('refresh-token', options.cookieSecure),
-          )
+          payload.logger.info({ clientIp: getClientIp(req), userId: user.id }, 'All sessions ended')
 
-          return new Response(JSON.stringify({ success: true }), { headers, status: 200 })
+          return authJson(
+            { success: true },
+            { cookies: [expiredPayloadCookie(payload), expiredLegacyCookie()] },
+          )
         } catch (error) {
           payload.logger.error({ err: error }, 'Logout all sessions failed')
-          return Response.json({ error: 'Logout failed' }, { status: 500 })
+          return authJson({ error: 'Logout failed' }, { status: 500 })
         }
       },
       method: 'post',

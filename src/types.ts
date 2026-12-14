@@ -1,9 +1,15 @@
 import type { Payload, PayloadRequest } from 'payload'
 
 /**
- * Default access token lifetime in seconds (15 minutes).
+ * Default lifetime of the Payload auth JWT (and of the matching entry in the
+ * user's `sessions` array) in seconds.
+ *
+ * This matches Payload's own default (`auth.tokenExpiration = 7200`) so that a
+ * session created by this plugin behaves exactly like a native login session.
+ * Raise it (e.g. 90 days) together with `admin.autoRefresh: true` for
+ * long-lived admin sessions.
  */
-export const DEFAULT_ACCESS_TOKEN_LIFETIME = 15 * 60
+export const DEFAULT_ACCESS_TOKEN_LIFETIME = 2 * 60 * 60
 
 /**
  * Default magic link validity in seconds (15 minutes).
@@ -11,21 +17,39 @@ export const DEFAULT_ACCESS_TOKEN_LIFETIME = 15 * 60
 export const DEFAULT_MAGIC_LINK_VALIDITY = 15 * 60
 
 /**
- * Default session lifetime in seconds (7 days).
+ * WebAuthn ceremonies are deliberately short-lived to limit the replay window.
  */
-export const DEFAULT_SESSION_LIFETIME = 7 * 24 * 60 * 60
+export const DEFAULT_CHALLENGE_TTL_SECONDS = 5 * 60
 
 /**
  * Default collection slugs used by the plugin.
  */
 export const DEFAULT_USERS_COLLECTION_SLUG = 'users'
-export const DEFAULT_SESSIONS_COLLECTION_SLUG = 'sessions'
 export const DEFAULT_WEBAUTHN_COLLECTION_SLUG = 'webauthn-credentials'
+export const DEFAULT_CHALLENGES_COLLECTION_SLUG = 'webauthn-challenges'
+export const DEFAULT_MAGIC_LINK_TOKENS_COLLECTION_SLUG = 'magic-link-tokens'
+export const DEFAULT_RATE_LIMITS_COLLECTION_SLUG = 'auth-rate-limits'
 
 /**
- * Name of the auth strategy the plugin registers on the users collection.
+ * Maximum number of passkeys a single user may register.
  */
-export const AUTH_STRATEGY_NAME = 'payload-auth'
+export const DEFAULT_MAX_PASSKEYS_PER_USER = 20
+
+/**
+ * Cookie that binds a WebAuthn ceremony to the browser that started it.
+ */
+export const CHALLENGE_COOKIE_NAME = 'payload-auth-challenge'
+
+/**
+ * Path the challenge cookie is scoped to. Keeping it narrow means the cookie is
+ * not sent with regular admin/api traffic.
+ */
+export const CHALLENGE_COOKIE_PATH = '/api/auth/webauthn'
+
+/**
+ * Supported UI/mail languages shipped by the plugin.
+ */
+export type PluginLanguage = 'de' | 'en'
 
 /**
  * Shape of a social account entry stored on the user document.
@@ -37,6 +61,27 @@ export interface SocialAccount {
 }
 
 /**
+ * Branding options for the plugin's transactional emails. Emails are built with
+ * inline CSS and a plain-text alternative, so they render in every mainstream
+ * client without external assets.
+ */
+export interface EmailBrandingConfig {
+  /** Legal/help text shown in the footer. */
+  footerText?: string
+  /**
+   * Language of the email texts. Defaults to the request language
+   * (`req.i18n.language`) and falls back to `en`.
+   */
+  locale?: PluginLanguage
+  /** Absolute URL of a logo image shown in the header. */
+  logoUrl?: string
+  /** Hex color used for the call-to-action button and accents. */
+  primaryColor?: string
+  /** Product name shown in the header and text. */
+  productName?: string
+}
+
+/**
  * Arguments passed to the `buildEmailHTML` / `buildEmailSubject` callbacks.
  */
 export interface MagicLinkEmailArgs {
@@ -44,18 +89,25 @@ export interface MagicLinkEmailArgs {
   context?: string
   /** Recipient email address. */
   email: string
+  /** Language the email is rendered in. */
+  language?: PluginLanguage
   /** The fully-qualified magic link URL. */
   url: string
 }
 
 /**
- * Magic link email configuration. Can be set globally (`email`) and
- * overridden per application context (`contexts.<name>.email`).
+ * Email configuration. Can be set globally (`email`) and overridden per
+ * application context (`contexts.<name>.email`).
  */
 export interface MagicLinkEmailConfig {
   /**
+   * Branding applied to the built-in templates. Ignored when
+   * `buildEmailHTML` is used.
+   */
+  branding?: EmailBrandingConfig
+  /**
    * Builds the HTML body of the magic link email.
-   * A neutral default template is used when omitted.
+   * A branded default template is used when omitted.
    */
   buildEmailHTML?: (args: MagicLinkEmailArgs) => Promise<string> | string
   /**
@@ -64,7 +116,12 @@ export interface MagicLinkEmailConfig {
    */
   from?: string
   /**
-   * The email subject. A neutral default is used when omitted.
+   * Send a "new passkey added" security notification to the account owner.
+   * @default true
+   */
+  notifyOnPasskeyAdded?: boolean
+  /**
+   * The email subject. A localized default is used when omitted.
    */
   subject?: ((args: { context?: string }) => string) | string
 }
@@ -73,7 +130,7 @@ export interface MagicLinkEmailConfig {
  * Per-application-context configuration. Contexts are entirely optional —
  * configure them when a single Payload instance serves multiple frontends
  * (e.g. a public app, a back-office, a partner portal) that need different
- * session lifetimes, login paths, or email branding.
+ * login paths or email branding.
  */
 export interface ApplicationContextConfig {
   /** Email configuration overrides for this context. */
@@ -83,11 +140,6 @@ export interface ApplicationContextConfig {
    * @default '/login'
    */
   loginPath?: string
-  /**
-   * Session (refresh token) lifetime for this context in seconds.
-   * @default DEFAULT_SESSION_LIFETIME (7 days)
-   */
-  sessionLifetime?: number
 }
 
 /**
@@ -108,19 +160,50 @@ export interface MagicLinkAllowUserArgs {
 }
 
 /**
+ * Who is allowed to log in at all. Without an allowlist only *existing* users
+ * are accepted — this plugin never creates accounts for unknown email
+ * addresses unless `magicLink.autoCreateUsers` is explicitly enabled.
+ */
+export interface AccessConfig {
+  /**
+   * Email domains that may request a magic link or register a passkey, e.g.
+   * `['example.com']`. Empty/omitted means: any domain of an existing user.
+   */
+  allowedDomains?: string[]
+  /**
+   * Roles that may log in. The user's role values are read from `roleField`.
+   * Empty/omitted means: any existing user (see `AccessConfig` doc above).
+   */
+  allowedRoles?: string[]
+  /**
+   * Field on the users collection that holds the role(s). Supports a single
+   * `select` field or a `select` field with `hasMany: true`.
+   * @default 'role'
+   */
+  roleField?: string
+}
+
+/**
  * Magic link behaviour configuration.
  */
 export interface MagicLinkConfig {
   /**
-   * Guard executed before a magic link is issued. Return `false` to deny
-   * the request (e.g. restrict an admin context to certain roles or email
-   * domains). The default allows all requests.
+   * Guard executed before a magic link is issued. Return `false` to deny the
+   * request (e.g. restrict an admin context to certain roles or email
+   * domains). Runs in addition to `access.allowedRoles` / `allowedDomains`.
+   * The user always sees the same generic response, so the guard cannot be
+   * used for account enumeration.
    */
   allowUser?: (args: MagicLinkAllowUserArgs) => boolean | Promise<boolean>
   /**
-   * Automatically create a user when no account exists for the requested
-   * email (passwordless registration).
-   * @default true
+   * Create a user when no account exists for the requested email
+   * (passwordless self-registration).
+   *
+   * SECURITY: leave this off unless self-registration is exactly what you
+   * want. Turning it on makes the login form a sign-up form, and every new
+   * account can reach the admin panel if your users collection grants a role
+   * by default.
+   * @default false
    */
   autoCreateUsers?: boolean
   /**
@@ -145,6 +228,18 @@ export interface OAuthProviderCredentials {
  * `FACEBOOK_OAUTH_CLIENT_SECRET` env vars.
  */
 export interface OAuthConfig {
+  /**
+   * Guard executed before an OAuth login completes. Return `false` to deny
+   * the login. Runs in addition to `access.allowedRoles` / `allowedDomains`.
+   */
+  allowUser?: (args: MagicLinkAllowUserArgs) => boolean | Promise<boolean>
+  /** Application context assigned to users created via OAuth. */
+  applicationContext?: string
+  /**
+   * Create a user when the provider returns an email that has no account yet.
+   * @default false
+   */
+  autoCreateUsers?: boolean
   providers?: {
     facebook?: OAuthProviderCredentials
     google?: OAuthProviderCredentials
@@ -161,6 +256,30 @@ export interface WebAuthnConfig {
    * their own credentials; the default denies everything else.
    */
   canManageUser?: (reqUser: Record<string, unknown>, targetUserId: string) => boolean
+  /**
+   * Upper bound of passkeys per user.
+   * @default 20
+   */
+  maxPerUser?: number
+  /**
+   * Ask the user right after a successful login whether they want to store a
+   * passkey for this device. Dismissals are remembered per device (unless the
+   * user clears site data).
+   * @default true
+   */
+  promptAfterLogin?: boolean
+  /**
+   * How long a dismissal of the passkey prompt is honored, in days.
+   * @default 30
+   */
+  promptReminderDays?: number
+  /**
+   * WebAuthn user verification requirement. `required` forces a biometric/PIN
+   * check for every ceremony, which is what makes a passkey a second factor
+   * rather than "something the device has".
+   * @default 'required'
+   */
+  userVerification?: 'preferred' | 'required'
 }
 
 /**
@@ -185,24 +304,54 @@ export interface AgentLoginConfig {
 }
 
 /**
- * Session cleanup job configuration.
+ * Fixed-window rate limit rule.
  */
-export interface SessionCleanupConfig {
-  /**
-   * Cron schedule for the cleanup job.
-   * @default '0 2 * * *' (daily at 2 AM)
-   */
-  cron?: string
-  /**
-   * Register a scheduled Payload job that deletes expired sessions.
-   * @default true
-   */
+export interface RateLimitRule {
+  /** Allowed requests per window. */
+  max: number
+  /** Window length in seconds. */
+  windowSeconds: number
+}
+
+/**
+ * Database-backed rate limiting. Counters live in a Payload collection with a
+ * MongoDB TTL index, so the limit is shared across all serverless instances
+ * (unlike in-memory counters, which reset on every cold start).
+ */
+export interface RateLimitConfig {
+  /** Turn rate limiting off (not recommended in production). @default true */
   enabled?: boolean
   /**
-   * Jobs queue name.
-   * @default 'default'
+   * Magic link requests per email address.
+   * @default { max: 3, windowSeconds: 900 }
    */
-  queue?: string
+  magicLinkRequestPerEmail?: RateLimitRule
+  /**
+   * Magic link requests per client IP.
+   * @default { max: 10, windowSeconds: 900 }
+   */
+  magicLinkRequestPerIp?: RateLimitRule
+  /**
+   * Magic link verification attempts per client IP.
+   * @default { max: 30, windowSeconds: 900 }
+   */
+  magicLinkVerifyPerIp?: RateLimitRule
+  /**
+   * Passkey authentication (login) verifications per client IP.
+   * @default { max: 30, windowSeconds: 60 }
+   */
+  passkeyAuthenticatePerIp?: RateLimitRule
+  /**
+   * Passkey authentication challenge creations per client IP. This is a global
+   * backstop for the only unauthenticated challenge endpoint.
+   * @default { max: 60, windowSeconds: 60 }
+   */
+  passkeyOptionsPerIp?: RateLimitRule
+  /**
+   * Passkey registrations per user.
+   * @default { max: 10, windowSeconds: 3600 }
+   */
+  passkeyRegisterPerUser?: RateLimitRule
 }
 
 /**
@@ -210,16 +359,11 @@ export interface SessionCleanupConfig {
  */
 export interface TokenConfig {
   /**
-   * Access token lifetime in seconds.
-   * @default 900 (15 minutes)
+   * Lifetime of the Payload auth JWT and of the user's session entry, in
+   * seconds. Payload's `auth.tokenExpiration`.
+   * @default 7200 (2 hours)
    */
   accessTokenLifetime?: number
-  /**
-   * Session (refresh token) lifetime in seconds, used when no
-   * per-context lifetime applies.
-   * @default 604800 (7 days)
-   */
-  defaultSessionLifetime?: number
   /**
    * Magic link validity in seconds.
    * @default 900 (15 minutes)
@@ -229,8 +373,8 @@ export interface TokenConfig {
 
 /**
  * Admin panel UI configuration. The plugin ships React components for the
- * Payload admin (magic link login form, passkey/OAuth login buttons, and a
- * passkey management field on the users collection) and injects them
+ * Payload admin (magic link login form, passkey/OAuth login buttons, passkey
+ * management, and the "add a passkey?" prompt) and injects them
  * automatically. Set `enabled: false` to opt out and wire your own.
  */
 export interface AdminUIConfig {
@@ -240,7 +384,7 @@ export interface AdminUIConfig {
    */
   context?: string
   /**
-   * Inject the admin login components and passkey management field.
+   * Inject the admin login components, passkey management field and prompt.
    * @default true
    */
   enabled?: boolean
@@ -262,9 +406,11 @@ export interface AdminUIConfig {
 }
 
 /**
- * Configuration options for the payload-auth plugin.
+ * Configuration options for the payload-auth-pwless plugin.
  */
 export interface PayloadAuthPluginConfig {
+  /** Who may log in (role/domain allowlist). */
+  access?: AccessConfig
   /** Admin panel UI (login components + passkey management field). */
   adminUI?: AdminUIConfig
   /** Dev-only agent auto-login configuration. */
@@ -275,9 +421,14 @@ export interface PayloadAuthPluginConfig {
    */
   allowedOrigins?: string[]
   /**
+   * Slug of the collection that stores single-use WebAuthn challenges.
+   * @default 'webauthn-challenges'
+   */
+  challengesCollectionSlug?: string
+  /**
    * Optional application contexts. When configured, an
    * `applicationContext` select field is added to the users collection and
-   * session lifetimes / login paths / emails can vary per context.
+   * login paths / email branding can vary per context.
    */
   contexts?: Record<string, ApplicationContextConfig>
   /**
@@ -296,7 +447,7 @@ export interface PayloadAuthPluginConfig {
    * Defaults to the first key of `contexts`.
    */
   defaultContext?: string
-  /** Global magic link email configuration. */
+  /** Global email configuration (branding, from, subject). */
   email?: MagicLinkEmailConfig
   /**
    * Enable the agent auto-login endpoint for local development testing.
@@ -312,7 +463,11 @@ export interface PayloadAuthPluginConfig {
   enableMagicLink?: boolean
   /**
    * Whether to enable OAuth social login.
-   * @default true
+   *
+   * SECURITY: OAuth is off by default because it is the easiest way to end up
+   * with accounts nobody provisioned. When enabled, `oauth.autoCreateUsers`
+   * stays `false` unless you turn it on explicitly.
+   * @default false
    */
   enableOAuth?: boolean
   /**
@@ -329,6 +484,11 @@ export interface PayloadAuthPluginConfig {
   enableWebAuthn?: boolean
   /** Magic link behaviour configuration. */
   magicLink?: MagicLinkConfig
+  /**
+   * Slug of the collection that stores hashed, single-use magic link tokens.
+   * @default 'magic-link-tokens'
+   */
+  magicLinkTokensCollectionSlug?: string
   /** OAuth configuration. */
   oauth?: OAuthConfig
   /**
@@ -347,6 +507,15 @@ export interface PayloadAuthPluginConfig {
     path?: ((args: { context?: string; host?: null | string }) => string) | string
   }
   /**
+   * Database-backed rate limiting configuration.
+   */
+  rateLimit?: RateLimitConfig
+  /**
+   * Slug of the collection that stores rate limit counters.
+   * @default 'auth-rate-limits'
+   */
+  rateLimitCollectionSlug?: string
+  /**
    * WebAuthn Relying Party ID (typically the domain without port).
    * Falls back to the hostname of `serverURL`.
    */
@@ -362,13 +531,6 @@ export interface PayloadAuthPluginConfig {
    * `http://localhost:3000`.
    */
   serverURL?: string
-  /** Session cleanup job configuration. */
-  sessionCleanup?: SessionCleanupConfig
-  /**
-   * Slug of the sessions collection the plugin creates.
-   * @default 'sessions'
-   */
-  sessionsCollectionSlug?: string
   /** Token configuration options. */
   tokens?: TokenConfig
   /**
@@ -390,16 +552,14 @@ export interface PayloadAuthPluginConfig {
  */
 export interface ResolvedTokenConfig {
   accessTokenLifetime: number
-  defaultSessionLifetime: number
   magicLinkValidity: number
-  /** Session lifetimes per configured context. */
-  sessionLifetimes: Record<string, number>
 }
 
 /**
  * Resolved plugin options with all defaults applied.
  */
 export interface ResolvedAuthPluginOptions {
+  access: Required<AccessConfig>
   /**
    * The Payload admin route, used as the default post-login redirect.
    * Resolved from the Payload config's `routes.admin` by the plugin.
@@ -417,6 +577,8 @@ export interface ResolvedAuthPluginOptions {
   agentLogin: Pick<AgentLoginConfig, 'secret'> &
     Required<Pick<AgentLoginConfig, 'allowedHostnames' | 'email'>>
   allowedOrigins: string[]
+  challengesSlug: string
+  challengeTtlSeconds: number
   contexts: Record<string, ApplicationContextConfig>
   /** Whether auth cookies carry the `Secure` attribute. */
   cookieSecure: boolean
@@ -429,22 +591,60 @@ export interface ResolvedAuthPluginOptions {
   enableWebAuthn: boolean
   magicLink: Pick<MagicLinkConfig, 'allowUser' | 'getLoginPath'> &
     Required<Pick<MagicLinkConfig, 'autoCreateUsers'>>
-  oauth: OAuthConfig
+  magicLinkTokensSlug: string
+  oauth: OAuthConfig & Required<Pick<OAuthConfig, 'autoCreateUsers'>>
   /**
    * Path of the frontend onboarding UI; `undefined` means no onboarding
    * redirect — `returnUrl` is honored instead.
    */
   onboardingPath:
     ((args: { context?: string; host?: null | string }) => string) | string | undefined
+  rateLimit: {
+    magicLinkRequestPerEmail: RateLimitRule
+    magicLinkRequestPerIp: RateLimitRule
+    magicLinkVerifyPerIp: RateLimitRule
+    passkeyAuthenticatePerIp: RateLimitRule
+    passkeyOptionsPerIp: RateLimitRule
+    passkeyRegisterPerUser: RateLimitRule
+  } & Required<
+    Omit<
+      RateLimitConfig,
+      | 'magicLinkRequestPerEmail'
+      | 'magicLinkRequestPerIp'
+      | 'magicLinkVerifyPerIp'
+      | 'passkeyAuthenticatePerIp'
+      | 'passkeyOptionsPerIp'
+      | 'passkeyRegisterPerUser'
+    >
+  >
+  rateLimitSlug: string
   rpID: string
   rpName: string
   serverURL: string
-  sessionCleanup: Required<SessionCleanupConfig>
-  sessionsSlug: string
   tokens: ResolvedTokenConfig
   usersSlug: string
-  webauthn: WebAuthnConfig
+  webauthn: {
+    canManageUser?: (reqUser: Record<string, unknown>, targetUserId: string) => boolean
+    maxPerUser: number
+    promptAfterLogin: boolean
+    promptReminderDays: number
+    userVerification: 'preferred' | 'required'
+  }
+  webauthnSlug: string
 }
+
+/**
+ * Default rate limits. Deliberately conservative: a small staff site never
+ * hits these, a scripted client does.
+ */
+export const DEFAULT_RATE_LIMITS = {
+  magicLinkRequestPerEmail: { max: 3, windowSeconds: 15 * 60 },
+  magicLinkRequestPerIp: { max: 10, windowSeconds: 15 * 60 },
+  magicLinkVerifyPerIp: { max: 30, windowSeconds: 15 * 60 },
+  passkeyAuthenticatePerIp: { max: 30, windowSeconds: 60 },
+  passkeyOptionsPerIp: { max: 60, windowSeconds: 60 },
+  passkeyRegisterPerUser: { max: 10, windowSeconds: 60 * 60 },
+} satisfies Record<string, RateLimitRule>
 
 /**
  * Returns the OAuth providers that have credentials configured, either via
@@ -477,18 +677,16 @@ export function resolveOptions(opts: PayloadAuthPluginConfig = {}): ResolvedAuth
   const contexts = opts.contexts ?? {}
   const contextNames = Object.keys(contexts)
 
-  const defaultSessionLifetime = opts.tokens?.defaultSessionLifetime ?? DEFAULT_SESSION_LIFETIME
-
-  const sessionLifetimes: Record<string, number> = {}
-  for (const name of contextNames) {
-    sessionLifetimes[name] = contexts[name].sessionLifetime ?? defaultSessionLifetime
-  }
-
-  const enableOAuth = opts.enableOAuth ?? true
+  const enableOAuth = opts.enableOAuth ?? false
   const enableWebAuthn = opts.enableWebAuthn ?? true
   const defaultContext = opts.defaultContext ?? contextNames[0]
 
   return {
+    access: {
+      allowedDomains: opts.access?.allowedDomains ?? [],
+      allowedRoles: opts.access?.allowedRoles ?? [],
+      roleField: opts.access?.roleField ?? 'role',
+    },
     // Overridden by the plugin with the Payload config's `routes.admin`.
     adminRoute: '/admin',
     adminUI: {
@@ -506,6 +704,8 @@ export function resolveOptions(opts: PayloadAuthPluginConfig = {}): ResolvedAuth
       secret: opts.agentLogin?.secret,
     },
     allowedOrigins: opts.allowedOrigins ?? [serverURL],
+    challengesSlug: opts.challengesCollectionSlug ?? DEFAULT_CHALLENGES_COLLECTION_SLUG,
+    challengeTtlSeconds: DEFAULT_CHALLENGE_TTL_SECONDS,
     contexts,
     cookieSecure: opts.cookies?.secure ?? url.protocol === 'https:',
     defaultContext,
@@ -517,27 +717,47 @@ export function resolveOptions(opts: PayloadAuthPluginConfig = {}): ResolvedAuth
     enableWebAuthn,
     magicLink: {
       allowUser: opts.magicLink?.allowUser,
-      autoCreateUsers: opts.magicLink?.autoCreateUsers ?? true,
+      autoCreateUsers: opts.magicLink?.autoCreateUsers ?? false,
       getLoginPath: opts.magicLink?.getLoginPath,
     },
-    oauth: opts.oauth ?? {},
+    magicLinkTokensSlug:
+      opts.magicLinkTokensCollectionSlug ?? DEFAULT_MAGIC_LINK_TOKENS_COLLECTION_SLUG,
+    oauth: {
+      ...(opts.oauth ?? {}),
+      autoCreateUsers: opts.oauth?.autoCreateUsers ?? false,
+    },
     onboardingPath: opts.onboarding?.path,
+    rateLimit: {
+      enabled: opts.rateLimit?.enabled ?? true,
+      magicLinkRequestPerEmail:
+        opts.rateLimit?.magicLinkRequestPerEmail ?? DEFAULT_RATE_LIMITS.magicLinkRequestPerEmail,
+      magicLinkRequestPerIp:
+        opts.rateLimit?.magicLinkRequestPerIp ?? DEFAULT_RATE_LIMITS.magicLinkRequestPerIp,
+      magicLinkVerifyPerIp:
+        opts.rateLimit?.magicLinkVerifyPerIp ?? DEFAULT_RATE_LIMITS.magicLinkVerifyPerIp,
+      passkeyAuthenticatePerIp:
+        opts.rateLimit?.passkeyAuthenticatePerIp ?? DEFAULT_RATE_LIMITS.passkeyAuthenticatePerIp,
+      passkeyOptionsPerIp:
+        opts.rateLimit?.passkeyOptionsPerIp ?? DEFAULT_RATE_LIMITS.passkeyOptionsPerIp,
+      passkeyRegisterPerUser:
+        opts.rateLimit?.passkeyRegisterPerUser ?? DEFAULT_RATE_LIMITS.passkeyRegisterPerUser,
+    },
+    rateLimitSlug: opts.rateLimitCollectionSlug ?? DEFAULT_RATE_LIMITS_COLLECTION_SLUG,
     rpID: opts.rpID ?? url.hostname,
     rpName: opts.rpName ?? 'Payload',
     serverURL,
-    sessionCleanup: {
-      cron: opts.sessionCleanup?.cron ?? '0 2 * * *',
-      enabled: opts.sessionCleanup?.enabled ?? true,
-      queue: opts.sessionCleanup?.queue ?? 'default',
-    },
-    sessionsSlug: opts.sessionsCollectionSlug ?? DEFAULT_SESSIONS_COLLECTION_SLUG,
     tokens: {
       accessTokenLifetime: opts.tokens?.accessTokenLifetime ?? DEFAULT_ACCESS_TOKEN_LIFETIME,
-      defaultSessionLifetime,
       magicLinkValidity: opts.tokens?.magicLinkValidity ?? DEFAULT_MAGIC_LINK_VALIDITY,
-      sessionLifetimes,
     },
     usersSlug: opts.usersCollectionSlug ?? DEFAULT_USERS_COLLECTION_SLUG,
-    webauthn: opts.webauthn ?? {},
+    webauthn: {
+      canManageUser: opts.webauthn?.canManageUser,
+      maxPerUser: opts.webauthn?.maxPerUser ?? DEFAULT_MAX_PASSKEYS_PER_USER,
+      promptAfterLogin: opts.webauthn?.promptAfterLogin ?? true,
+      promptReminderDays: opts.webauthn?.promptReminderDays ?? 30,
+      userVerification: opts.webauthn?.userVerification ?? 'required',
+    },
+    webauthnSlug: opts.webauthnCollectionSlug ?? DEFAULT_WEBAUTHN_COLLECTION_SLUG,
   }
 }

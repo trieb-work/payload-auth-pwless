@@ -1,75 +1,56 @@
-import { createHash, randomBytes, randomUUID } from 'crypto'
+import { createHash } from 'crypto'
 import { type JWTPayload, jwtVerify, SignJWT } from 'jose'
 
-import { DEFAULT_ACCESS_TOKEN_LIFETIME, DEFAULT_MAGIC_LINK_VALIDITY } from '../types'
-
 /**
- * Encodes the PAYLOAD_SECRET as a Uint8Array for use with jose.
- * Must match the secret Payload uses for HS256 JWT signing.
+ * Purpose-bound signing keys.
+ *
+ * Magic link tokens and OAuth `state` values are signed with a key derived from
+ * `PAYLOAD_SECRET` plus a purpose label. This means a magic link token can never
+ * be mistaken for a Payload auth token (Payload's own strategy signs and
+ * verifies with `sha256(config.secret).hex.slice(0, 32)`), and the two token
+ * types cannot be swapped for each other even if their claims were to collide.
  */
-function getSecret(): Uint8Array {
+function getPurposeKey(purpose: string): Uint8Array {
   const secret = process.env.PAYLOAD_SECRET
+
   if (!secret) {
     throw new Error('PAYLOAD_SECRET environment variable is required')
   }
-  return new TextEncoder().encode(secret)
+
+  return createHash('sha256').update(`${secret}:${purpose}`).digest()
 }
 
 /**
- * Claims embedded in access tokens issued by this plugin.
- * Compatible with Payload's native JWT format (id, collection, email).
+ * SHA-256 hash of a token, hex encoded.
+ *
+ * Magic link tokens are stored hashed: a database read (backup, log, replica)
+ * must not hand out a working login link.
  */
-export interface AuthTokenClaims extends JWTPayload {
+export function hashToken(token: string): string {
+  return createHash('sha256').update(token).digest('hex')
+}
+
+export interface MagicLinkTokenClaims extends JWTPayload {
   applicationContext?: string
-  collection: string
   email: string
-  id: string
+  jti: string
 }
 
 /**
- * Signs a new access token in Payload-compatible JWT format (HS256).
- * Used by the refresh/revalidate flow and custom login routes.
- */
-export async function signAccessToken(
-  claims: {
-    applicationContext?: string
-    collection?: string
-    email: string
-    id: string
-  },
-  lifetimeSeconds: number = DEFAULT_ACCESS_TOKEN_LIFETIME,
-): Promise<string> {
-  return new SignJWT({
-    id: claims.id,
-    applicationContext: claims.applicationContext,
-    collection: claims.collection ?? 'users',
-    email: claims.email,
-  })
-    .setProtectedHeader({ alg: 'HS256', typ: 'JWT' })
-    .setIssuedAt()
-    .setExpirationTime(`${lifetimeSeconds}s`)
-    .sign(getSecret())
-}
-
-/**
- * Verifies a Payload-compatible JWT and returns its claims.
- * Throws if the token is invalid, expired, or malformed.
- */
-export async function verifyAccessToken(token: string): Promise<AuthTokenClaims> {
-  const { payload } = await jwtVerify(token, getSecret())
-  return payload as AuthTokenClaims
-}
-
-/**
- * Signs a short-lived JWT for magic link tokens.
+ * Signs a short-lived, single-use magic link token.
  */
 export async function signMagicLinkToken(
   claims: {
     applicationContext?: string
     email: string
   },
-  validitySeconds: number = DEFAULT_MAGIC_LINK_VALIDITY,
+  validitySeconds: number,
 ): Promise<string> {
+  const jti = createHash('sha256')
+    .update(`${claims.email}:${Date.now()}:${Math.random()}`)
+    .digest('hex')
+    .slice(0, 32)
+
   return new SignJWT({
     applicationContext: claims.applicationContext,
     email: claims.email,
@@ -77,61 +58,31 @@ export async function signMagicLinkToken(
   })
     .setProtectedHeader({ alg: 'HS256', typ: 'JWT' })
     .setIssuedAt()
-    .setJti(randomUUID())
+    .setJti(jti)
     .setExpirationTime(`${validitySeconds}s`)
-    .sign(getSecret())
+    .sign(getPurposeKey('magic-link'))
 }
 
 /**
  * Verifies a magic link token and returns its claims.
+ * Throws when the token is expired, tampered with or of the wrong type.
  */
-export async function verifyMagicLinkToken(
-  token: string,
-): Promise<{ applicationContext?: string; email: string; jti: string }> {
-  const { payload } = await jwtVerify(token, getSecret())
+export async function verifyMagicLinkToken(token: string): Promise<MagicLinkTokenClaims> {
+  const { payload } = await jwtVerify(token, getPurposeKey('magic-link'))
+
   if (payload.purpose !== 'magic-link') {
     throw new Error('Invalid token purpose')
   }
-  if (!payload.jti) {
+
+  if (typeof payload.jti !== 'string' || !payload.jti) {
     throw new Error('Magic link token missing jti')
   }
-  return {
-    applicationContext: payload.applicationContext as string | undefined,
-    email: payload.email as string,
-    jti: payload.jti,
-  }
-}
 
-/**
- * Signs a short-lived JWT for WebAuthn challenge storage (5 minutes).
- * This avoids server-side session state for challenge verification.
- */
-export async function signChallengeToken(challenge: string, userId?: string): Promise<string> {
-  return new SignJWT({
-    challenge,
-    purpose: 'webauthn-challenge',
-    userId,
-  })
-    .setProtectedHeader({ alg: 'HS256', typ: 'JWT' })
-    .setIssuedAt()
-    .setExpirationTime('5m')
-    .sign(getSecret())
-}
+  if (typeof payload.email !== 'string' || !payload.email) {
+    throw new Error('Magic link token missing email')
+  }
 
-/**
- * Verifies a WebAuthn challenge token and returns the challenge string.
- */
-export async function verifyChallengeToken(
-  token: string,
-): Promise<{ challenge: string; userId?: string }> {
-  const { payload } = await jwtVerify(token, getSecret())
-  if (payload.purpose !== 'webauthn-challenge') {
-    throw new Error('Invalid token purpose')
-  }
-  return {
-    challenge: payload.challenge as string,
-    userId: payload.userId as string | undefined,
-  }
+  return payload as MagicLinkTokenClaims
 }
 
 /**
@@ -139,17 +90,20 @@ export async function verifyChallengeToken(
  */
 export interface OAuthStateClaims {
   appContext?: string
+  codeVerifier?: string
   provider: string
   returnUrl: string
 }
 
 /**
- * Signs the OAuth `state` param as a short-lived JWT so it can't be
- * tampered with in transit (e.g. to redirect to an attacker-controlled URL).
+ * Signs the OAuth `state` param (and, for providers that support it, the PKCE
+ * `code_verifier`) as a short-lived JWT so neither can be tampered with in
+ * transit — e.g. to redirect to an attacker-controlled URL.
  */
 export async function signOAuthState(claims: OAuthStateClaims): Promise<string> {
   return new SignJWT({
     appContext: claims.appContext,
+    codeVerifier: claims.codeVerifier,
     provider: claims.provider,
     purpose: 'oauth-state',
     returnUrl: claims.returnUrl,
@@ -157,43 +111,23 @@ export async function signOAuthState(claims: OAuthStateClaims): Promise<string> 
     .setProtectedHeader({ alg: 'HS256', typ: 'JWT' })
     .setIssuedAt()
     .setExpirationTime('10m')
-    .sign(getSecret())
+    .sign(getPurposeKey('oauth-state'))
 }
 
 /**
  * Verifies an OAuth `state` JWT and returns its claims.
  */
 export async function verifyOAuthState(token: string): Promise<OAuthStateClaims> {
-  const { payload } = await jwtVerify(token, getSecret())
+  const { payload } = await jwtVerify(token, getPurposeKey('oauth-state'))
+
   if (payload.purpose !== 'oauth-state') {
     throw new Error('Invalid token purpose')
   }
+
   return {
     appContext: payload.appContext as string | undefined,
+    codeVerifier: payload.codeVerifier as string | undefined,
     provider: payload.provider as string,
     returnUrl: payload.returnUrl as string,
   }
-}
-
-/**
- * Generates a cryptographically secure random token (hex-encoded).
- * Used for refresh tokens.
- */
-export function generateSecureToken(): string {
-  return randomBytes(32).toString('hex')
-}
-
-/**
- * Generates a device fingerprint from the User-Agent only.
- *
- * NOTE: The client IP is deliberately NOT part of the fingerprint. IP
- * addresses change for many legitimate reasons (dual-stack IPv4/IPv6,
- * mobile ↔ Wi-Fi switching, CGNAT, VPNs, rotating load-balancer egress IPs),
- * which would cause false "device mismatch" logouts for the same browser.
- * The high-entropy refresh token remains the actual security boundary; the
- * User-Agent fingerprint is only a weak secondary signal that detects the
- * refresh token being replayed from a clearly different client.
- */
-export function generateDeviceFingerprint(userAgent: string): string {
-  return createHash('sha256').update(userAgent).digest('hex')
 }

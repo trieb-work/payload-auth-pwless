@@ -1,14 +1,13 @@
-import type {
-  AuthStrategyFunction,
-  AuthStrategyResult,
-  CollectionConfig,
-  Config,
-  Plugin,
-} from 'payload'
+import type { CollectionConfig, Config, Plugin } from 'payload'
+
+import { de } from '@payloadcms/translations/languages/de'
+import { en } from '@payloadcms/translations/languages/en'
 
 import type { PayloadAuthPluginConfig, ResolvedAuthPluginOptions } from './types'
 
-import { buildSessionsCollection } from './collections/Sessions'
+import { buildAuthRateLimitsCollection } from './collections/AuthRateLimits'
+import { buildMagicLinkTokensCollection } from './collections/MagicLinkTokens'
+import { buildWebAuthnChallengesCollection } from './collections/WebAuthnChallenges'
 import { buildWebAuthnCredentialsCollection } from './collections/WebAuthnCredentials'
 import { createAgentLoginEndpoint } from './endpoints/agent-login'
 import { createLogoutEndpoints } from './endpoints/logout'
@@ -19,34 +18,32 @@ import { createRefreshEndpoints } from './endpoints/refresh'
 import { createWebAuthnEndpoints } from './endpoints/webauthn'
 import { buildUserFields } from './fields/userFields'
 import { createTrackLastLoginHook } from './hooks/afterLogin'
-import { AUTH_STRATEGY_NAME, DEFAULT_WEBAUTHN_COLLECTION_SLUG, resolveOptions } from './types'
-import { asLoosePayload } from './utilities/loosePayload'
-import { cleanupExpiredSessions } from './utilities/session'
-import { verifyAccessToken } from './utilities/tokens'
+import { pluginTranslations } from './i18n/translations'
+import { resolveOptions } from './types'
+import { ensureTtlIndexes } from './utilities/ttlIndexes'
 
 /**
  * Passwordless authentication plugin for Payload CMS.
  *
- * Provides a complete, self-hosted authentication system:
- * - WebAuthn/passkey support (registration + authentication)
- * - Magic link email login
- * - OAuth social login (Google, Facebook)
- * - Custom session management with refresh tokens (HttpOnly cookies)
- * - Optional application contexts with per-context session lifetimes,
- *   login paths, and email branding
- * - Last login tracking (timestamp + IP)
- * - Scheduled cleanup of expired sessions
+ * Provides a self-hosted passwordless login on top of Payload's *native*
+ * session model:
+ * - WebAuthn/passkey registration and login (usernameless, conditional UI)
+ * - Single-use magic link email login
+ * - Optional OAuth social login (Google, Facebook)
+ * - Payload-native JWT sessions: same secret, `tokenExpiration`, `sessions`
+ *   array, `payload-token` cookie attributes, refresh and logout
+ * - German/English admin UI and transactional emails
  *
  * The plugin modifies the incoming Payload config by:
- * 1. Adding new collections (webauthn-credentials, sessions)
- * 2. Extending the users collection with auth fields, hooks, and a custom
- *    JWT auth strategy (replacing the local email+password strategy)
+ * 1. Adding internal collections (webauthn-credentials, webauthn-challenges,
+ *    magic-link-tokens, auth-rate-limits)
+ * 2. Extending the users collection with auth fields, hooks and sessions
  * 3. Registering API endpoints for all auth flows
- * 4. Registering a scheduled Payload job to clean up expired sessions
+ * 4. Injecting admin UI components and de/en translations
+ * 5. Creating MongoDB TTL indexes for the short-lived collections
  */
 export const authPlugin = (pluginOptions: PayloadAuthPluginConfig = {}): Plugin => {
   const options = resolveOptions(pluginOptions)
-  const webauthnSlug = pluginOptions.webauthnCollectionSlug ?? DEFAULT_WEBAUTHN_COLLECTION_SLUG
 
   return (incomingConfig: Config): Config => {
     const config = { ...incomingConfig }
@@ -55,25 +52,36 @@ export const authPlugin = (pluginOptions: PayloadAuthPluginConfig = {}): Plugin 
     // post-login redirect target across all auth flows.
     options.adminRoute = incomingConfig.routes?.admin ?? '/admin'
 
-    // --- 1. Add new collections ---
+    // --- 1. Add internal collections ---
     config.collections = [
       ...(config.collections || []),
-      buildWebAuthnCredentialsCollection({ usersSlug: options.usersSlug, webauthnSlug }),
-      buildSessionsCollection({ sessionsSlug: options.sessionsSlug, usersSlug: options.usersSlug }),
+      buildWebAuthnCredentialsCollection({
+        usersSlug: options.usersSlug,
+        webauthnSlug: options.webauthnSlug,
+      }),
+      buildWebAuthnChallengesCollection({
+        challengesSlug: options.challengesSlug,
+        usersSlug: options.usersSlug,
+      }),
+      buildMagicLinkTokensCollection({
+        magicLinkTokensSlug: options.magicLinkTokensSlug,
+        usersSlug: options.usersSlug,
+      }),
+      buildAuthRateLimitsCollection({ rateLimitSlug: options.rateLimitSlug }),
     ]
 
     // --- 2. Extend the users collection ---
-    config.collections = config.collections.map((collection) => {
-      if (collection.slug === options.usersSlug) {
-        return extendUsersCollection(collection, options)
-      }
-      return collection
-    })
+    config.collections = config.collections.map((collection) =>
+      collection.slug === options.usersSlug ?
+        extendUsersCollection(collection, options)
+      : collection,
+    )
 
     // --- 3. Register API endpoints ---
-    const endpoints = [
+    config.endpoints = [
+      ...(config.endpoints || []),
       ...(options.enableMagicLink ? createMagicLinkEndpoints(options) : []),
-      ...(options.enableWebAuthn ? createWebAuthnEndpoints(options, webauthnSlug) : []),
+      ...(options.enableWebAuthn ? createWebAuthnEndpoints(options, options.webauthnSlug) : []),
       ...(options.enableOAuth ? createOAuthEndpoints(options) : []),
       ...createRefreshEndpoints(options),
       ...createLogoutEndpoints(options),
@@ -81,76 +89,38 @@ export const authPlugin = (pluginOptions: PayloadAuthPluginConfig = {}): Plugin 
       ...(options.enableAgentLogin ? [createAgentLoginEndpoint(options)] : []),
     ]
 
-    config.endpoints = [...(config.endpoints || []), ...endpoints]
+    // --- 4. i18n (German + English) and admin UI components ---
+    config.i18n = mergeI18n(config)
 
-    // --- 4. Inject admin panel login components ---
-    // Magic link form above Payload's login form (beforeLogin) and
-    // OAuth/passkey buttons below it (afterLogin). Opt out via
-    // `adminUI.enabled: false`.
     if (options.adminUI.enabled) {
-      const redirectPath = options.adminUI.redirectPath ?? options.adminRoute
-
-      const beforeLogin = [...(config.admin?.components?.beforeLogin || [])]
-      const afterLogin = [...(config.admin?.components?.afterLogin || [])]
-
-      if (options.enableMagicLink) {
-        beforeLogin.push({
-          clientProps: {
-            context: options.adminUI.context,
-            redirectPath,
-          },
-          path: '@trieb.work/payload-auth-pwless/client#AdminMagicLinkLogin',
-        })
-      }
-
-      if (options.enableWebAuthn || options.adminUI.oauthProviders.length > 0) {
-        afterLogin.push({
-          clientProps: {
-            context: options.adminUI.context,
-            oauthProviders: options.adminUI.oauthProviders,
-            redirectPath,
-            showPasskey: options.enableWebAuthn,
-          },
-          path: '@trieb.work/payload-auth-pwless/client#AdminLoginButtons',
-        })
-      }
-
-      config.admin = {
-        ...(config.admin || {}),
-        components: {
-          ...(config.admin?.components || {}),
-          afterLogin,
-          beforeLogin,
-        },
-      }
+      config.admin = injectAdminComponents(config.admin, options)
     }
 
-    // --- 5. Register scheduled job for session cleanup ---
-    // Uses PayloadCMS 3 Jobs Queue. The task is auto-queued by its `schedule`.
-    // To actually execute the queued jobs, the root config must also configure
-    // `jobs.autoRun` (or use Vercel Cron / a custom runner on serverless).
-    if (options.sessionCleanup.enabled) {
-      config.jobs = {
-        ...(config.jobs || {}),
-        tasks: [
-          ...(config.jobs?.tasks || []),
-          {
-            slug: 'cleanup-expired-sessions',
-            handler: async ({ req }) => {
-              const deletedCount = await cleanupExpiredSessions(req.payload, options.sessionsSlug)
-              req.payload.logger.info({ deletedCount }, 'Session cleanup completed')
-              return { output: { deletedCount } }
-            },
-            label: 'Cleanup Expired Sessions',
-            schedule: [
-              {
-                cron: options.sessionCleanup.cron,
-                queue: options.sessionCleanup.queue,
-              },
-            ],
-          },
-        ],
+    // --- 5. MongoDB TTL indexes for the short-lived collections ---
+    const previousOnInit = config.onInit
+
+    config.onInit = async (payload) => {
+      if (typeof previousOnInit === 'function') {
+        await previousOnInit(payload)
       }
+
+      await ensureTtlIndexes(payload, [
+        {
+          name: `${options.challengesSlug}_expires_at_ttl`,
+          collection: options.challengesSlug,
+          field: 'expiresAt',
+        },
+        {
+          name: `${options.magicLinkTokensSlug}_expires_at_ttl`,
+          collection: options.magicLinkTokensSlug,
+          field: 'expiresAt',
+        },
+        {
+          name: `${options.rateLimitSlug}_expires_at_ttl`,
+          collection: options.rateLimitSlug,
+          field: 'expiresAt',
+        },
+      ])
     }
 
     return config
@@ -158,7 +128,107 @@ export const authPlugin = (pluginOptions: PayloadAuthPluginConfig = {}): Plugin 
 }
 
 /**
- * Extends the users collection with auth-related fields, hooks, and config.
+ * Registers the plugin's translations inside Payload's i18n configuration so
+ * the admin UI follows the panel's language switcher, and the consuming app can
+ * override every string through its own `i18n.translations`.
+ *
+ * `supportedLanguages` values must be real Payload language objects
+ * (`{ dateFNSKey, translations }`), not language codes — that is what
+ * `initI18n` reads. The app's own `supportedLanguages` entries win, so an app
+ * can still drop German.
+ */
+function mergeI18n(config: Config): Config['i18n'] {
+  const existing = config.i18n as
+    | {
+        fallbackLanguage?: string
+        supportedLanguages?: Record<string, unknown>
+        translations?: Record<string, Record<string, unknown>>
+      }
+    | undefined
+
+  return {
+    ...(existing ?? {}),
+    supportedLanguages: {
+      de,
+      en,
+      ...(existing?.supportedLanguages ?? {}),
+    },
+    translations: {
+      ...(existing?.translations ?? {}),
+      de: { ...(existing?.translations?.de ?? {}), ...pluginTranslations.de },
+      en: { ...(existing?.translations?.en ?? {}), ...pluginTranslations.en },
+    },
+  } as unknown as Config['i18n']
+}
+
+function injectAdminComponents(
+  admin: Config['admin'],
+  options: ResolvedAuthPluginOptions,
+): Config['admin'] {
+  const redirectPath = options.adminUI.redirectPath ?? options.adminRoute
+
+  const beforeLogin = [...(admin?.components?.beforeLogin || [])]
+  const afterLogin = [...(admin?.components?.afterLogin || [])]
+  const beforeDashboard = [...(admin?.components?.beforeDashboard || [])]
+
+  if (options.enableMagicLink) {
+    beforeLogin.push({
+      clientProps: {
+        context: options.adminUI.context,
+        promptAfterLogin: options.webauthn.promptAfterLogin,
+        redirectPath,
+        showPasskey: options.enableWebAuthn,
+      },
+      path: '@trieb.work/payload-auth-pwless/client#AdminMagicLinkLogin',
+    })
+  }
+
+  if (options.enableWebAuthn || options.adminUI.oauthProviders.length > 0) {
+    afterLogin.push({
+      clientProps: {
+        context: options.adminUI.context,
+        oauthProviders: options.adminUI.oauthProviders,
+        promptAfterLogin: options.webauthn.promptAfterLogin,
+        redirectPath,
+        showPasskey: options.enableWebAuthn,
+      },
+      path: '@trieb.work/payload-auth-pwless/client#AdminLoginButtons',
+    })
+  }
+
+  if (options.enableWebAuthn && options.webauthn.promptAfterLogin) {
+    // "Add a passkey for this device?" prompt after a successful login. The
+    // dismissal is remembered per device for `promptReminderDays`.
+    beforeDashboard.push({
+      clientProps: {
+        reminderDays: options.webauthn.promptReminderDays,
+      },
+      path: '@trieb.work/payload-auth-pwless/client#AddPasskeyPrompt',
+    })
+  }
+
+  return {
+    ...(admin || {}),
+    components: {
+      ...(admin?.components || {}),
+      afterLogin,
+      beforeDashboard,
+      beforeLogin,
+    },
+  }
+}
+
+/**
+ * Extends the users collection with the plugin's fields and the native session
+ * configuration.
+ *
+ * SESSION PARITY (see the v0.2.0 → v0.3.0 migration notes): Payload only
+ * injects its `sessions` array field, registers its `local-jwt` strategy and
+ * lets `refreshOperation` extend a session when the local strategy is enabled.
+ * A plugin that installs its own auth strategy with a hand-rolled secret (as
+ * v0.2.0 did) produces tokens Payload cannot verify — sessions then die as soon
+ * as the browser tries to refresh them. This plugin therefore keeps Payload's
+ * own strategy and signs its sessions with Payload's helpers.
  */
 function extendUsersCollection(
   collection: CollectionConfig,
@@ -166,26 +236,26 @@ function extendUsersCollection(
 ): CollectionConfig {
   const existingFields = collection.fields || []
   const existingHooks = collection.hooks || {}
+  const existingAuth = typeof collection.auth === 'object' ? collection.auth : {}
 
   return {
     ...collection,
     auth: {
-      ...(typeof collection.auth === 'object' ? collection.auth : {}),
+      ...existingAuth,
       cookies: {
         sameSite: 'Lax' as const,
-        secure: options.cookieSecure,
+        ...(existingAuth.cookies ?? {}),
+        secure: existingAuth.cookies?.secure ?? options.cookieSecure,
       },
-      disableLocalStrategy: true,
-      lockTime: 600_000, // 10 minutes
-      maxLoginAttempts: 5,
-      strategies: [
-        {
-          name: AUTH_STRATEGY_NAME,
-          authenticate: createAuthStrategy(options),
-        },
-      ],
-      tokenExpiration: options.tokens.accessTokenLifetime,
-      useSessions: false,
+      // Required: without the local strategy Payload registers no JWT strategy
+      // and no `sessions` field, which breaks refresh and logout. Setting it to
+      // `undefined` (rather than merely not passing it) also overrides an app
+      // or another plugin that turned it on.
+      disableLocalStrategy: undefined,
+      lockTime: existingAuth.lockTime ?? 600_000, // 10 minutes
+      maxLoginAttempts: existingAuth.maxLoginAttempts ?? 5,
+      tokenExpiration: existingAuth.tokenExpiration ?? options.tokens.accessTokenLifetime,
+      useSessions: true,
     },
     fields: [...existingFields, ...buildUserFields(options)],
     hooks: {
@@ -195,57 +265,5 @@ function extendUsersCollection(
         createTrackLastLoginHook(options.usersSlug),
       ],
     },
-  }
-}
-
-/**
- * Custom auth strategy for Payload's admin panel and API.
- *
- * Extracts the JWT from the `payload-token` cookie or Authorization header,
- * verifies it with PAYLOAD_SECRET (HS256), and returns the user document.
- * This replaces Payload's built-in local strategy (email+password).
- */
-function createAuthStrategy(options: ResolvedAuthPluginOptions): AuthStrategyFunction {
-  return async ({ headers, isGraphQL, payload }) => {
-    try {
-      // Extract token from Authorization header or cookie
-      const authHeader = headers.get('authorization') || headers.get('Authorization')
-      let token: null | string = null
-
-      if (authHeader?.startsWith('JWT ') || authHeader?.startsWith('Bearer ')) {
-        token = authHeader.split(' ')[1]
-      }
-
-      if (!token) {
-        const cookieHeader = headers.get('cookie') || ''
-        const match = cookieHeader.match(/payload-token=([^;]+)/)
-        token = match?.[1] || null
-      }
-
-      if (!token) {
-        return { user: null }
-      }
-
-      const claims = await verifyAccessToken(token)
-
-      if (!claims.id || claims.collection !== options.usersSlug) {
-        return { user: null }
-      }
-
-      const user = await asLoosePayload(payload).findByID({
-        id: claims.id,
-        collection: options.usersSlug,
-        depth: isGraphQL ? 0 : 1,
-      })
-
-      if (!user) {
-        return { user: null }
-      }
-
-      const authedUser = { ...user, _strategy: AUTH_STRATEGY_NAME, collection: options.usersSlug }
-      return { user: authedUser as unknown as AuthStrategyResult['user'] }
-    } catch {
-      return { user: null }
-    }
   }
 }

@@ -177,13 +177,20 @@ Object first, message string second (Pino syntax).
 
 ## Security rules
 
-- Never bypass or weaken the rate-limiting logic on `magic-link` or `refresh`
-  endpoints without a documented justification.
+- Never bypass or weaken the rate-limiting logic on the magic link, passkey or
+  refresh endpoints without a documented justification.
 - Never remove the `allowedHostnames` check in the agent-login endpoint.
 - Always validate `returnUrl` values as same-origin, path-relative URLs before
   using them in a redirect.
-- Do not re-enable Payload's built-in email+password local strategy
-  (`disableLocalStrategy` must remain `true`).
+- Never override `auth.strategies` and never set `auth.disableLocalStrategy`:
+  Payload only registers its `local-jwt` strategy, the `sessions` array field
+  and the refresh behaviour while the local strategy is enabled. Session tokens
+  must be created through `issuePayloadSession()` so they are verifiable by
+  Payload.
+- Never trust a user id from a request body — bind credentials, sessions and
+  magic links to the authenticated session user.
+- Keep the magic link request response identical for existing, unknown and
+  disallowed addresses (no account enumeration).
 
 ---
 

@@ -1,21 +1,48 @@
 import type { Endpoint, PayloadRequest } from 'payload'
 
+import { timingSafeEqual } from 'crypto'
+
 import type { ResolvedAuthPluginOptions } from '../types'
 
-import { getClientIp } from '../utilities/getClientIp'
 import { asLoosePayload } from '../utilities/loosePayload'
+import { issuePayloadSession } from '../utilities/nativeSession'
+import { generateUnusablePassword } from '../utilities/passwords'
 import { isSafeRedirectPath } from '../utilities/requestOrigin'
-import { buildAuthCookieHeader, createSession } from '../utilities/session'
+
+/**
+ * Constant-time comparison of two secrets. Length differences are folded into
+ * the result instead of returning early, so the comparison does not leak the
+ * secret's length or prefix.
+ */
+function secretsMatch(provided: null | string, expected: string): boolean {
+  if (!provided) {
+    return false
+  }
+
+  const providedBytes = Buffer.from(provided)
+  const expectedBytes = Buffer.from(expected)
+
+  if (providedBytes.length !== expectedBytes.length) {
+    // Still compare against the expected value to keep the timing similar.
+    timingSafeEqual(expectedBytes, expectedBytes)
+    return false
+  }
+
+  return timingSafeEqual(providedBytes, expectedBytes)
+}
 
 /**
  * Creates a GET endpoint for agent/browser auto-login on localhost.
  *
  * Security model:
  * - The endpoint is only registered when `enableAgentLogin: true` is passed
- *   to the plugin config.
+ *   to the plugin config. It is a development/CI convenience only: enabling it
+ *   in production turns a shared secret and the `Host` header into a login
+ *   bypass.
  * - It only responds to requests from allowlisted (localhost) hostnames.
  * - Requires a shared secret (`agentLogin.secret` option or the
- *   `AGENT_AUTO_LOGIN_SECRET` env var) as matching query param.
+ *   `AGENT_AUTO_LOGIN_SECRET` env var) as matching query param, compared in
+ *   constant time.
  * - Creates or reuses a single agent user (default `agent@localhost.dev`).
  *
  * Usage:
@@ -45,7 +72,7 @@ export function createAgentLoginEndpoint(options: ResolvedAuthPluginOptions): En
 
       const url = new URL(req.url || '/', options.serverURL)
       const providedSecret = url.searchParams.get('secret')
-      if (providedSecret !== secret) {
+      if (!secretsMatch(providedSecret, secret)) {
         payload.logger.warn('Agent login denied — invalid secret provided')
         return new Response('Forbidden', { status: 403 })
       }
@@ -67,7 +94,10 @@ export function createAgentLoginEndpoint(options: ResolvedAuthPluginOptions): En
 
       if (!user) {
         try {
-          const data: Record<string, unknown> = { email: agentEmail }
+          const data: Record<string, unknown> = {
+            email: agentEmail,
+            password: generateUnusablePassword(),
+          }
           if (options.enableOnboarding) {
             data.firstName = 'Agent'
             data.lastName = 'Browser'
@@ -87,39 +117,15 @@ export function createAgentLoginEndpoint(options: ResolvedAuthPluginOptions): En
         }
       }
 
-      const session = await createSession({
-        clientIp: getClientIp(req),
+      const session = await issuePayloadSession({
         payload,
-        sessionsSlug: options.sessionsSlug,
-        tokenConfig: options.tokens,
-        user: {
-          id: String(user.id),
-          applicationContext: user.applicationContext as null | string | undefined,
-          email: user.email as string,
-        },
-        userAgent: req.headers?.get?.('user-agent') || undefined,
+        req,
+        userId: String(user.id),
         usersSlug: options.usersSlug,
       })
 
-      const headers = new Headers()
-      headers.append(
-        'Set-Cookie',
-        buildAuthCookieHeader(
-          'payload-token',
-          session.accessToken,
-          options.tokens.accessTokenLifetime,
-          options.cookieSecure,
-        ),
-      )
-      headers.append(
-        'Set-Cookie',
-        buildAuthCookieHeader(
-          'refresh-token',
-          session.refreshToken,
-          Math.floor((session.expiresAt.getTime() - Date.now()) / 1000),
-          options.cookieSecure,
-        ),
-      )
+      const headers = new Headers({ 'Cache-Control': 'no-store' })
+      headers.append('Set-Cookie', session.cookie)
 
       const requestedReturnUrl = url.searchParams.get('returnUrl') || options.adminRoute
       headers.append(

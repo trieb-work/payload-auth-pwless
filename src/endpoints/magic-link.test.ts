@@ -2,7 +2,14 @@ import type { PayloadRequest } from 'payload'
 
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 
+import {
+  cookieValue,
+  createMockPayload,
+  makeRequest,
+  type MockPayload,
+} from '../../tests/helpers/mockPayload'
 import { resolveOptions } from '../types'
+import { hashToken } from '../utilities/tokens'
 import { createMagicLinkEndpoints } from './magic-link'
 
 beforeAll(() => {
@@ -13,324 +20,318 @@ afterAll(() => {
   vi.unstubAllEnvs()
 })
 
-const mockOptions = resolveOptions({ serverURL: 'http://localhost:3006' })
+const baseOptions = resolveOptions({ serverURL: 'http://localhost:3006' })
 
-// Each test uses its own unique client IP so the module-level in-memory rate
-// limiter in ../utilities/rateLimit does not leak state across test cases.
-let ipCounter = 0
-function uniqueIp(): string {
-  ipCounter += 1
-  return `10.0.0.${ipCounter}`
-}
-
-function makeReq(
-  body: unknown,
-  overrides: { headers?: Record<string, string>; payload?: Record<string, unknown> } = {},
-): PayloadRequest {
+function endpoints(options = baseOptions) {
+  const created = createMagicLinkEndpoints(options)
   return {
-    headers: new Headers({ 'x-forwarded-for': uniqueIp(), ...overrides.headers }),
-    json: async () => body,
-    payload: {
-      create: vi.fn(),
-      find: vi.fn().mockResolvedValue({ docs: [] }),
-      logger: { error: vi.fn(), info: vi.fn(), warn: vi.fn() },
-      sendEmail: vi.fn().mockResolvedValue(undefined),
-      ...overrides.payload,
-    },
-  } as unknown as PayloadRequest
+    request: created.find((endpoint) => endpoint.path === '/auth/magic-link/request')!.handler,
+    verify: created.find((endpoint) => endpoint.path === '/auth/magic-link/verify')!.handler,
+  }
 }
 
-describe('createMagicLinkEndpoints', () => {
-  it('should return /auth/magic-link/request and /auth/magic-link/verify', () => {
-    const endpoints = createMagicLinkEndpoints(mockOptions)
-    expect(endpoints.map((e) => e.path)).toEqual([
-      '/auth/magic-link/request',
-      '/auth/magic-link/verify',
-    ])
-    expect(endpoints.every((e) => e.method === 'post')).toBe(true)
+interface Harness {
+  payload: MockPayload
+  sendEmail: ReturnType<typeof vi.fn>
+  store: ReturnType<typeof createMockPayload>['store']
+}
+
+/**
+ * Builds a mock Payload with an existing, allowed user and a working
+ * `sendEmail` spy.
+ */
+function harness(
+  args: { email?: string; role?: string; usersAuth?: Record<string, unknown> } = {},
+): Harness {
+  const email = args.email ?? 'user@example.com'
+  const { payload, store } = createMockPayload({ usersAuth: args.usersAuth })
+
+  store.users.push({
+    id: 'user-1',
+    email,
+    firstName: 'Sabine',
+    role: args.role ?? 'admin',
   })
 
-  describe('/auth/magic-link/request', () => {
-    it('should return success:true and send an email for a known user', async () => {
-      const endpoints = createMagicLinkEndpoints(mockOptions)
-      const handler = endpoints[0].handler
+  const sendEmail = vi.fn().mockResolvedValue(undefined)
+  ;(payload as unknown as { sendEmail: unknown }).sendEmail = sendEmail
 
-      const existingUser = { id: 'user-1', email: 'user@example.com' }
-      const mockSendEmail = vi.fn().mockResolvedValue(undefined)
-      const req = makeReq(
-        { email: 'user@example.com' },
-        {
-          payload: {
-            find: vi.fn().mockResolvedValue({ docs: [existingUser] }),
-            sendEmail: mockSendEmail,
-          },
-        },
-      )
+  return { payload, sendEmail, store }
+}
 
-      const response = await handler(req)
-      expect(response.status).toBe(200)
-      const body = await response.json()
-      expect(body.success).toBe(true)
+function req(harnessRef: Harness, body: unknown, ip = '10.0.0.1'): PayloadRequest {
+  return makeRequest({
+    body,
+    headers: { 'x-forwarded-for': ip },
+    payload: harnessRef.payload,
+  })
+}
+
+describe('magic link request', () => {
+  it('sends a link for an existing, allowed user and stores only a hash', async () => {
+    const h = harness()
+    const response = await endpoints().request(req(h, { email: 'user@example.com' }))
+
+    expect(response.status).toBe(200)
+    expect(await response.json()).toEqual({
+      message: expect.any(String),
+      success: true,
     })
+    expect(h.sendEmail).toHaveBeenCalledTimes(1)
 
-    it('anti-enumeration: returns success:true even for an unknown user when autoCreateUsers is disabled', async () => {
-      const options = resolveOptions({
-        magicLink: { autoCreateUsers: false },
-        serverURL: 'http://localhost:3006',
-      })
-      const endpoints = createMagicLinkEndpoints(options)
-      const handler = endpoints[0].handler
+    const stored = h.store['magic-link-tokens']
+    expect(stored).toHaveLength(1)
+    expect(stored[0].user).toBe('user-1')
+    expect(stored[0].email).toBe('user@example.com')
+    expect(stored[0].consumedAt).toBeUndefined()
 
-      const mockCreate = vi.fn()
-      const req = makeReq(
-        { email: 'unknown@example.com' },
-        {
-          payload: {
-            create: mockCreate,
-            find: vi.fn().mockResolvedValue({ docs: [] }),
-          },
-        },
-      )
-
-      const response = await handler(req)
-      expect(response.status).toBe(200)
-      const body = await response.json()
-      expect(body.success).toBe(true)
-      expect(mockCreate).not.toHaveBeenCalled()
-    })
-
-    it('anti-enumeration: returns success:true even when the request handler throws internally', async () => {
-      const endpoints = createMagicLinkEndpoints(mockOptions)
-      const handler = endpoints[0].handler
-
-      const req = makeReq(
-        { email: 'user@example.com' },
-        {
-          payload: {
-            find: vi.fn().mockRejectedValue(new Error('db unavailable')),
-          },
-        },
-      )
-
-      const response = await handler(req)
-      expect(response.status).toBe(200)
-      const body = await response.json()
-      expect(body.success).toBe(true)
-    })
-
-    it('auto-create: creates a new user when autoCreateUsers is enabled (default) and none exists', async () => {
-      const endpoints = createMagicLinkEndpoints(mockOptions)
-      const handler = endpoints[0].handler
-
-      const mockCreate = vi.fn().mockResolvedValue({ id: 'new-user', email: 'newuser@example.com' })
-      const req = makeReq(
-        { email: 'newuser@example.com' },
-        {
-          payload: {
-            create: mockCreate,
-            find: vi.fn().mockResolvedValue({ docs: [] }),
-          },
-        },
-      )
-
-      const response = await handler(req)
-      expect(response.status).toBe(200)
-      const body = await response.json()
-      expect(body.success).toBe(true)
-      expect(mockCreate).toHaveBeenCalledWith(
-        expect.objectContaining({
-          collection: 'users',
-          data: expect.objectContaining({ email: 'newuser@example.com' }),
-        }),
-      )
-    })
-
-    it('should reject an invalid email with 400', async () => {
-      const endpoints = createMagicLinkEndpoints(mockOptions)
-      const handler = endpoints[0].handler
-
-      const req = makeReq({ email: 'not-an-email' })
-
-      const response = await handler(req)
-      expect(response.status).toBe(400)
-    })
-
-    it('should enforce rate limiting after the configured number of requests', async () => {
-      const endpoints = createMagicLinkEndpoints(mockOptions)
-      const handler = endpoints[0].handler
-
-      const ip = uniqueIp()
-      const makeFixedIpReq = () =>
-        ({
-          headers: new Headers({ 'x-forwarded-for': ip }),
-          json: async () => ({ email: 'ratelimit@example.com' }),
-          payload: {
-            create: vi.fn(),
-            find: vi
-              .fn()
-              .mockResolvedValue({ docs: [{ id: 'user-1', email: 'ratelimit@example.com' }] }),
-            logger: { error: vi.fn(), info: vi.fn(), warn: vi.fn() },
-            sendEmail: vi.fn().mockResolvedValue(undefined),
-          },
-        }) as unknown as PayloadRequest
-
-      // magicLinkRateLimit allows 5 requests per 15 minute window.
-      let lastResponse
-      for (let i = 0; i < 6; i++) {
-        lastResponse = await handler(makeFixedIpReq())
-      }
-
-      expect(lastResponse!.status).toBe(429)
-      const body = await lastResponse!.json()
-      expect(body.error).toBe('Too many requests')
-    })
+    // The plaintext token must never be persisted.
+    const emailArgs = h.sendEmail.mock.calls[0][0] as { html: string; text: string }
+    const token = new URL(emailArgs.html.match(/href="([^"]+)"/)![1]).searchParams.get('token')!
+    expect(token.length).toBeGreaterThan(20)
+    expect(JSON.stringify(stored[0])).not.toContain(token)
+    expect(stored[0].tokenHash).toBe(hashToken(token))
   })
 
-  describe('/auth/magic-link/verify', () => {
-    it('should return 400 when token is missing', async () => {
-      const endpoints = createMagicLinkEndpoints(mockOptions)
-      const handler = endpoints[1].handler
+  it('returns an identical response for unknown, disallowed and allowed addresses (no enumeration)', async () => {
+    const h = harness()
+    const handlers = endpoints()
 
-      const req = makeReq({})
-      const response = await handler(req)
-      expect(response.status).toBe(400)
+    const allowed = await handlers.request(req(h, { email: 'user@example.com' }, '10.0.0.1'))
+    const unknown = await handlers.request(req(h, { email: 'nobody@example.com' }, '10.0.0.2'))
+    const disallowedDomain = await handlers.request(
+      req(h, { email: 'user@other-domain.test' }, '10.0.0.3'),
+    )
+
+    const bodies = await Promise.all([allowed.json(), unknown.json(), disallowedDomain.json()])
+
+    expect(allowed.status).toBe(200)
+    expect(bodies[1]).toEqual(bodies[0])
+    expect(bodies[2]).toEqual(bodies[0])
+    expect(h.sendEmail).toHaveBeenCalledTimes(1)
+  })
+
+  it('honours the role allowlist', async () => {
+    const options = resolveOptions({
+      access: { allowedRoles: ['admin'] },
+      serverURL: 'http://localhost:3006',
+    })
+    const h = harness({ role: 'editor' })
+    const handlers = endpoints(options)
+
+    const response = await handlers.request(req(h, { email: 'user@example.com' }))
+
+    expect(response.status).toBe(200)
+    expect(h.sendEmail).not.toHaveBeenCalled()
+    expect(h.store['magic-link-tokens']).toHaveLength(0)
+  })
+
+  it('honours the domain allowlist', async () => {
+    const options = resolveOptions({
+      access: { allowedDomains: ['example.com'] },
+      serverURL: 'http://localhost:3006',
+    })
+    const h = harness({ email: 'user@evil.test' })
+    const handlers = endpoints(options)
+
+    await handlers.request(req(h, { email: 'user@evil.test' }))
+
+    expect(h.sendEmail).not.toHaveBeenCalled()
+  })
+
+  it('does not create accounts unless autoCreateUsers is explicitly enabled', async () => {
+    const h = harness()
+
+    await endpoints().request(req(h, { email: 'newcomer@example.com' }))
+
+    expect(h.store.users).toHaveLength(1)
+    expect(h.sendEmail).not.toHaveBeenCalled()
+  })
+
+  it('creates an account when autoCreateUsers is enabled', async () => {
+    const options = resolveOptions({
+      magicLink: { autoCreateUsers: true },
+      serverURL: 'http://localhost:3006',
+    })
+    const h = harness()
+    const handlers = endpoints(options)
+
+    await handlers.request(req(h, { email: 'newcomer@example.com' }))
+
+    expect(h.store.users).toHaveLength(2)
+    expect(h.sendEmail).toHaveBeenCalledTimes(1)
+  })
+
+  it('rejects malformed input without leaking anything', async () => {
+    const h = harness()
+    const handlers = endpoints()
+
+    const response = await handlers.request(req(h, { email: 'not-an-email' }))
+
+    expect(response.status).toBe(400)
+    expect(h.sendEmail).not.toHaveBeenCalled()
+  })
+
+  it('rate limits per email address', async () => {
+    const options = resolveOptions({
+      rateLimit: { magicLinkRequestPerEmail: { max: 2, windowSeconds: 900 } },
+      serverURL: 'http://localhost:3006',
+    })
+    const h = harness()
+    const handlers = endpoints(options)
+
+    const first = await handlers.request(req(h, { email: 'user@example.com' }, '10.0.1.1'))
+    const second = await handlers.request(req(h, { email: 'user@example.com' }, '10.0.1.2'))
+    const third = await handlers.request(req(h, { email: 'user@example.com' }, '10.0.1.3'))
+
+    expect(first.status).toBe(200)
+    expect(second.status).toBe(200)
+    expect(third.status).toBe(429)
+  })
+
+  it('rate limits per client IP', async () => {
+    const options = resolveOptions({
+      rateLimit: { magicLinkRequestPerIp: { max: 1, windowSeconds: 900 } },
+      serverURL: 'http://localhost:3006',
+    })
+    const h = harness()
+    const handlers = endpoints(options)
+
+    await handlers.request(req(h, { email: 'a@example.com' }, '10.0.2.1'))
+    const blocked = await handlers.request(req(h, { email: 'b@example.com' }, '10.0.2.1'))
+
+    expect(blocked.status).toBe(429)
+  })
+})
+
+describe('magic link verification', () => {
+  async function requestToken(h: Harness, options = baseOptions): Promise<string> {
+    const handlers = endpoints(options)
+    await handlers.request(req(h, { email: 'user@example.com' }))
+    const emailArgs = h.sendEmail.mock.calls[0][0] as { html: string }
+    return new URL(emailArgs.html.match(/href="([^"]+)"/)![1]).searchParams.get('token')!
+  }
+
+  it('consumes the token and creates a native Payload session', async () => {
+    const h = harness()
+    const handlers = endpoints()
+    const token = await requestToken(h)
+
+    const response = await handlers.verify(req(h, { token }, '10.1.0.1'))
+
+    expect(response.status).toBe(200)
+    const body = (await response.json()) as { user: { id: string } }
+    expect(body.user.id).toBe('user-1')
+
+    const cookies = response.headers.getSetCookie()
+    const sessionCookie = cookies.find((cookie) => cookie.startsWith('payload-token='))
+    expect(sessionCookie).toBeDefined()
+    expect(sessionCookie).toContain('HttpOnly')
+    expect(sessionCookie).toContain('Path=/')
+    expect(sessionCookie).toContain('SameSite=Lax')
+
+    // Native session bookkeeping: the sid is in the user's sessions array.
+    const sessions = h.store.users[0].sessions as { id: string }[]
+    expect(Array.isArray(sessions)).toBe(true)
+    expect(sessions).toHaveLength(1)
+
+    // The cookie carries a Payload-native JWT whose `sid` matches the stored
+    // session — that is what makes refresh and logout work unchanged.
+    const accessToken = cookieValue(sessionCookie!, 'payload-token')!
+    const claims = JSON.parse(
+      Buffer.from(accessToken.split('.')[1], 'base64url').toString('utf8'),
+    ) as { collection?: string; email?: string; id?: string; sid?: string }
+
+    expect(claims.id).toBe('user-1')
+    expect(claims.collection).toBe('users')
+    expect(claims.email).toBe('user@example.com')
+    expect(claims.sid).toBe(sessions[0].id)
+  })
+
+  it('rejects a replayed token (single use)', async () => {
+    const h = harness()
+    const handlers = endpoints()
+    const token = await requestToken(h)
+
+    const first = await handlers.verify(req(h, { token }, '10.1.1.1'))
+    const replay = await handlers.verify(req(h, { token }, '10.1.1.2'))
+
+    expect(first.status).toBe(200)
+    expect(replay.status).toBe(401)
+    expect(await replay.json()).toEqual({ error: expect.stringContaining('invalid') })
+  })
+
+  it('rejects an expired token', async () => {
+    const options = resolveOptions({
+      serverURL: 'http://localhost:3006',
+      tokens: { magicLinkValidity: 900 },
+    })
+    const h = harness()
+    const handlers = endpoints(options)
+    const token = await requestToken(h, options)
+
+    // Age the stored record past its expiry.
+    h.store['magic-link-tokens'][0].expiresAt = new Date(Date.now() - 1000).toISOString()
+
+    const response = await handlers.verify(req(h, { token }, '10.1.2.1'))
+
+    expect(response.status).toBe(401)
+  })
+
+  it('rejects a malformed token with a 400', async () => {
+    const h = harness()
+    const handlers = endpoints()
+    await requestToken(h)
+
+    const response = await handlers.verify(req(h, { token: 'garbage' }, '10.1.3.1'))
+
+    expect(response.status).toBe(400)
+  })
+
+  it('rejects a well-formed but invalid token with the generic error', async () => {
+    const h = harness()
+    const handlers = endpoints()
+    await requestToken(h)
+
+    const response = await handlers.verify(req(h, { token: 'not.a.token' }, '10.1.3.2'))
+
+    expect(response.status).toBe(401)
+    expect(await response.json()).toEqual({ error: expect.stringContaining('invalid') })
+  })
+
+  it('rejects a valid token whose user lost access in the meantime', async () => {
+    const h = harness({ role: 'editor' })
+    const options = resolveOptions({
+      access: { allowedRoles: ['admin'] },
+      serverURL: 'http://localhost:3006',
     })
 
-    it('should return 401 for an invalid/unparseable token', async () => {
-      const endpoints = createMagicLinkEndpoints(mockOptions)
-      const handler = endpoints[1].handler
+    // Issue the token with the role still granted, then remove the role.
+    const permissive = resolveOptions({ serverURL: 'http://localhost:3006' })
+    const token = await requestToken(h, permissive)
 
-      const req = makeReq({ token: 'not-a-valid-jwt' })
-      const response = await handler(req)
-      expect(response.status).toBe(401)
-      const body = await response.json()
-      expect(body.error).toBe('Invalid or expired magic link')
-    })
+    const handlers = endpoints(options)
+    const response = await handlers.verify(req(h, { token }, '10.1.4.1'))
 
-    it('magic-link token is rejected on second use (one-time-use enforcement)', async () => {
-      const { signMagicLinkToken } = await import('../utilities/tokens')
+    expect(response.status).toBe(401)
+    expect(h.store.users[0].sessions ?? []).toHaveLength(0)
+  })
 
-      const existingUser = {
-        id: 'user-replay',
-        applicationContext: null,
-        email: 'replay@example.com',
-      }
+  it('rejects a magic link token that is used as an access token', async () => {
+    const h = harness()
+    const token = await requestToken(h)
 
-      // Simulate the session DB: empty before first use, populated after.
-      const sessionsSlug = mockOptions.sessionsSlug // 'sessions'
-      const fakeSession = { id: 'session-1', magicLinkTokenId: 'some-jti' }
+    // Unrelated endpoint: the signing keys are purpose-bound, so a magic link
+    // token can never be mistaken for a Payload auth token.
+    const { jwtVerify } = await import('jose')
+    const { createHash } = await import('crypto')
+    const { payload: mockPayload } = h as unknown as { payload: MockPayload }
+    const sameKey = createHash('sha256').update(`${process.env.PAYLOAD_SECRET}:magic-link`).digest()
+    const otherKey = createHash('sha256').update('other-purpose-key').digest()
+    const payloadAuthKey = new TextEncoder().encode(String(mockPayload.secret))
 
-      const mockCreate = vi.fn().mockResolvedValue(fakeSession)
-      const mockUpdate = vi.fn().mockResolvedValue(existingUser)
-
-      // find() is called twice per verify invocation:
-      //   1. sessions collection  — JTI replay check
-      //   2. users collection     — look up the user by email
-      //
-      // First verify call:  sessions → empty (token not yet used), users → user
-      // Second verify call: sessions → fakeSession (token already used) → rejected
-      const mockFind = vi.fn().mockImplementation(({ collection }: { collection: string }) => {
-        if (collection === sessionsSlug) {
-          // After the first successful verify, the session exists in DB.
-          // We track call count on the sessions branch to toggle behaviour.
-          const sessionCallCount = mockFind.mock.calls.filter(
-            ([arg]: [{ collection: string }]) => arg.collection === sessionsSlug,
-          ).length
-          // On the very first sessions-find (call 1) return empty; thereafter return the used session.
-          return Promise.resolve({ docs: sessionCallCount > 1 ? [fakeSession] : [] })
-        }
-        // Users collection — always return the user.
-        return Promise.resolve({ docs: [existingUser] })
-      })
-
-      const makeVerifyReq = (token: string) =>
-        makeReq(
-          { token },
-          {
-            payload: {
-              create: mockCreate,
-              find: mockFind,
-              update: mockUpdate,
-            },
-          },
-        )
-
-      const endpoints = createMagicLinkEndpoints(mockOptions)
-      const verifyHandler = endpoints[1].handler
-
-      const token = await signMagicLinkToken({ email: 'replay@example.com' })
-
-      const firstResponse = await verifyHandler(makeVerifyReq(token))
-      expect(firstResponse.status).toBe(200)
-
-      // Second call with the same token must be rejected.
-      const secondResponse = await verifyHandler(makeVerifyReq(token))
-      expect(secondResponse.status).toBe(401)
-    })
-
-    it('parallel replay: only one of two concurrent verify requests for the same token succeeds', async () => {
-      const { signMagicLinkToken } = await import('../utilities/tokens')
-
-      const existingUser = {
-        id: 'user-parallel',
-        applicationContext: null,
-        email: 'parallel@example.com',
-      }
-      const sessionsSlug = mockOptions.sessionsSlug
-
-      // Both concurrent requests hit the JTI check at the same instant and
-      // both see an empty sessions collection — this is the race window.
-      // The DB unique constraint on magicLinkTokenId is the last line of
-      // defence: the second create() must throw a unique-violation error.
-      let createCallCount = 0
-      const mockCreate = vi.fn().mockImplementation(() => {
-        createCallCount++
-        if (createCallCount > 1) {
-          // Simulate the DB rejecting the duplicate magicLinkTokenId.
-          return Promise.reject(new Error('duplicate key: magicLinkTokenId'))
-        }
-        return Promise.resolve({ id: `session-${createCallCount}`, magicLinkTokenId: 'jti' })
-      })
-
-      const mockUpdate = vi.fn().mockResolvedValue(existingUser)
-
-      // Both requests observe an empty sessions collection (race window:
-      // neither has committed yet when both execute the JTI check).
-      const mockFind = vi.fn().mockImplementation(({ collection }: { collection: string }) => {
-        if (collection === sessionsSlug) {
-          return Promise.resolve({ docs: [] }) // always empty — simulates the race
-        }
-        return Promise.resolve({ docs: [existingUser] })
-      })
-
-      const makeVerifyReq = (token: string) =>
-        makeReq(
-          { token },
-          {
-            payload: {
-              create: mockCreate,
-              find: mockFind,
-              update: mockUpdate,
-            },
-          },
-        )
-
-      const endpoints = createMagicLinkEndpoints(mockOptions)
-      const verifyHandler = endpoints[1].handler
-
-      const token = await signMagicLinkToken({ email: 'parallel@example.com' })
-
-      // Fire both requests simultaneously — neither sees the other's session yet.
-      const [res1, res2] = await Promise.all([
-        verifyHandler(makeVerifyReq(token)),
-        verifyHandler(makeVerifyReq(token)),
-      ])
-
-      const statuses = [res1.status, res2.status].sort()
-
-      // Exactly one must succeed (200) and one must fail (401 or 500).
-      expect(statuses[0]).toBe(200)
-      expect(statuses[1]).toBeGreaterThanOrEqual(401)
-    })
+    await expect(jwtVerify(token, sameKey)).resolves.toBeDefined()
+    await expect(jwtVerify(token, otherKey)).rejects.toThrow()
+    await expect(jwtVerify(token, payloadAuthKey)).rejects.toThrow()
   })
 })

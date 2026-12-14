@@ -2,25 +2,45 @@ import type { Endpoint, PayloadRequest } from 'payload'
 
 import type { ResolvedAuthPluginOptions } from '../types'
 
+import { authJson } from '../utilities/cookies'
 import {
   buildMagicLinkEmail,
   resolveEmailConfig,
   resolveEmailFrom,
-  resolveEmailSubject,
 } from '../utilities/emailTemplates'
-import { AuthErrors } from '../utilities/errorResponses'
-import { getClientIp } from '../utilities/getClientIp'
+import { getClientIdentifier, getClientIp } from '../utilities/getClientIp'
+import {
+  isLoginAllowedForUser,
+  resolveMagicLinkUser,
+  resolveRequestLanguage,
+} from '../utilities/loginGuard'
 import { asLoosePayload } from '../utilities/loosePayload'
-import { magicLinkRateLimit } from '../utilities/rateLimit'
-import { getLoginPath, getRequestOrigin } from '../utilities/requestOrigin'
-import { buildAuthCookieHeader, createSession } from '../utilities/session'
-import { signMagicLinkToken, verifyMagicLinkToken } from '../utilities/tokens'
-import { validateMagicLinkRequest } from '../utilities/validation'
+import { issuePayloadSession } from '../utilities/nativeSession'
+import { consumeRateLimit, rateLimitHeaders } from '../utilities/rateLimiter'
+import { buildMagicLinkUrl } from '../utilities/requestOrigin'
+import { hashToken, signMagicLinkToken, verifyMagicLinkToken } from '../utilities/tokens'
+import { sanitizeString, validateEmail, validateToken } from '../utilities/validation'
+
+/**
+ * The single response every magic link request receives, regardless of whether
+ * the address exists, whether it is allowed and whether the mail was sent.
+ *
+ * Account enumeration is the reason this is a constant: an attacker must not be
+ * able to turn the login form into a "is this person a customer?" oracle.
+ */
+const GENERIC_MAGIC_LINK_RESPONSE = {
+  message: 'If the address belongs to an active account, a login link is on its way.',
+  success: true,
+}
+
+const GENERIC_MAGIC_LINK_ERROR = {
+  error: 'This link is invalid, expired or has already been used.',
+}
 
 /**
  * Creates the magic link endpoints:
- * - POST /api/auth/magic-link/request  — sends a magic link email
- * - POST /api/auth/magic-link/verify   — verifies a magic link token and logs in
+ * - POST /api/auth/magic-link/request — emails a single-use login link
+ * - POST /api/auth/magic-link/verify  — consumes the link and starts a session
  */
 export function createMagicLinkEndpoints(options: ResolvedAuthPluginOptions): Endpoint[] {
   const contextNames = Object.keys(options.contexts)
@@ -30,20 +50,20 @@ export function createMagicLinkEndpoints(options: ResolvedAuthPluginOptions): En
       handler: async (req: PayloadRequest) => {
         const { payload } = req
 
-        // Apply rate limiting
-        const rateLimitResult = await magicLinkRateLimit(req)
-        if (!rateLimitResult.success) {
-          return Response.json(
-            { error: 'Too many requests' },
-            {
-              headers: {
-                'Retry-After': '900',
-                'X-RateLimit-Limit': '5',
-                'X-RateLimit-Remaining': '0',
-                'X-RateLimit-Reset': String(Math.ceil((rateLimitResult.resetTime || 0) / 1000)),
-              },
-              status: 429,
-            },
+        const ipLimit = await consumeRateLimit({
+          collection: options.rateLimitSlug,
+          identifier: `magic-link:request:${getClientIdentifier(req)}`,
+          max: options.rateLimit.magicLinkRequestPerIp.max,
+          payload,
+          req,
+          windowSeconds: options.rateLimit.magicLinkRequestPerIp.windowSeconds,
+        })
+
+        if (options.rateLimit.enabled && !ipLimit.allowed) {
+          payload.logger.warn({ clientIp: getClientIp(req) }, 'Magic link request rate limited')
+          return authJson(
+            { error: 'Too many requests. Please try again later.' },
+            { headers: rateLimitHeaders(ipLimit), status: 429 },
           )
         }
 
@@ -51,118 +71,125 @@ export function createMagicLinkEndpoints(options: ResolvedAuthPluginOptions): En
         try {
           body = await req.json!()
         } catch {
-          return AuthErrors.invalidRequest('Invalid JSON in request body')
+          return authJson({ error: 'Invalid JSON in request body' }, { status: 400 })
         }
 
-        // Validate input
-        const validation = validateMagicLinkRequest(body, contextNames)
-        if (validation.error) {
-          return AuthErrors.invalidRequest(validation.error)
+        const rawEmail = (body as { email?: unknown } | null)?.email
+        const rawContext = (body as { applicationContext?: unknown } | null)?.applicationContext
+
+        const emailError = validateEmail(rawEmail)
+        if (emailError) {
+          return authJson({ error: emailError }, { status: 400 })
         }
 
-        const { applicationContext, email } = validation.data!
+        const email = sanitizeString(rawEmail).toLowerCase()
+
+        let applicationContext: string | undefined
+        if (rawContext) {
+          if (typeof rawContext !== 'string' || !contextNames.includes(rawContext)) {
+            return authJson(
+              { error: `Invalid application context. Must be one of: ${contextNames.join(', ')}` },
+              { status: 400 },
+            )
+          }
+          applicationContext = sanitizeString(rawContext)
+        }
+
+        // Per-address limit. Applied to unknown addresses too, so the limiter
+        // itself is not an existence oracle.
+        const emailLimit = await consumeRateLimit({
+          collection: options.rateLimitSlug,
+          identifier: `magic-link:request:email:${email}`,
+          max: options.rateLimit.magicLinkRequestPerEmail.max,
+          payload,
+          req,
+          windowSeconds: options.rateLimit.magicLinkRequestPerEmail.windowSeconds,
+        })
+
+        if (options.rateLimit.enabled && !emailLimit.allowed) {
+          payload.logger.warn({ email }, 'Magic link request rate limited (per address)')
+          return authJson(
+            { error: 'Too many requests. Please try again later.' },
+            { headers: rateLimitHeaders(emailLimit), status: 429 },
+          )
+        }
 
         try {
-          // Find user by email
-          const result = await asLoosePayload(payload).find({
-            collection: options.usersSlug,
-            depth: 1,
-            limit: 1,
-            where: { email: { equals: email } },
+          const lookup = await resolveMagicLinkUser({
+            context: applicationContext,
+            email,
+            options,
+            payload,
+            req,
           })
 
-          let user = result.docs[0]
-
-          // Custom guard — e.g. restrict an admin context to certain roles
-          // or email domains. Defaults to allowing every request.
-          if (options.magicLink.allowUser) {
-            const allowed = await options.magicLink.allowUser({
-              context: applicationContext,
-              email,
-              payload,
-              req,
-              user: (user as null | Record<string, unknown>) ?? null,
-            })
-            if (!allowed) {
-              payload.logger.warn(
-                { context: applicationContext, email },
-                'Magic link request denied by allowUser guard',
-              )
-              return Response.json({ error: 'Access denied' }, { status: 403 })
-            }
+          if (!lookup.user || lookup.reason === 'unknown-user') {
+            payload.logger.warn({ email, reason: lookup.reason }, 'Magic link request not sent')
+            return authJson(GENERIC_MAGIC_LINK_RESPONSE)
           }
 
-          if (!user) {
-            if (!options.magicLink.autoCreateUsers) {
-              payload.logger.warn(
-                { email },
-                'Magic link request for unknown user (autoCreateUsers disabled)',
-              )
-              // Return success to prevent email enumeration
-              return Response.json({ success: true })
-            }
-
-            // Auto-create user (passwordless registration)
-            payload.logger.info({ email }, 'Creating new user via magic link request')
-            const data: Record<string, unknown> = { email }
-            const context = applicationContext || options.defaultContext
-            if (contextNames.length > 0 && context) {
-              data.applicationContext = context
-            }
-            user = await asLoosePayload(payload).create({
-              collection: options.usersSlug,
-              data,
-            })
+          if (lookup.reason !== 'allowed' && lookup.reason !== 'created') {
+            payload.logger.warn(
+              { email, reason: lookup.reason, userId: lookup.user.id },
+              'Magic link request denied by access rules',
+            )
+            return authJson(GENERIC_MAGIC_LINK_RESPONSE)
           }
 
-          // Generate magic link token
+          const user = lookup.user
+          const userId = String(user.id)
+
           const token = await signMagicLinkToken(
-            {
-              applicationContext,
-              email: user.email as string,
-            },
+            { applicationContext, email: String(user.email) },
             options.tokens.magicLinkValidity,
           )
 
-          // Build magic link URL from the actual request origin
-          const origin = getRequestOrigin(req, options.serverURL)
-          const loginPath = getLoginPath(options, applicationContext, req.headers?.get?.('host'))
-          const magicLinkUrl = `${origin}${loginPath}?token=${token}`
-
-          // Resolve email configuration (per-context overrides > global > defaults)
-          const context = applicationContext || (user.applicationContext as string | undefined)
-          const emailConfig = resolveEmailConfig(options, context)
-          const emailSubject = resolveEmailSubject(emailConfig, context)
-          const emailFrom = resolveEmailFrom(emailConfig)
-          const emailHtml = await buildMagicLinkEmail(emailConfig, {
-            context,
-            email: user.email as string,
-            url: magicLinkUrl,
+          // Only the hash is persisted: a leaked database must not yield a
+          // usable login link.
+          await asLoosePayload(payload).create({
+            collection: options.magicLinkTokensSlug,
+            data: {
+              ...(applicationContext ? { applicationContext } : {}),
+              email: String(user.email),
+              expiresAt: new Date(
+                Date.now() + options.tokens.magicLinkValidity * 1000,
+              ).toISOString(),
+              tokenHash: hashToken(token),
+              user: userId,
+            },
           })
 
-          // Fire-and-forget: send email without awaiting to prevent
-          // Payload's handleEndpoints from intercepting APIError responses.
-          // Errors are logged but never exposed to the client (anti-enumeration).
-          void payload
-            .sendEmail({
-              from: emailFrom,
-              html: emailHtml,
-              subject: emailSubject,
-              to: user.email,
-            })
-            .then(() => {
-              payload.logger.info({ email, userId: user.id }, 'Magic link sent')
-            })
-            .catch((emailError: unknown) => {
-              payload.logger.error({ email, err: emailError }, 'Failed to send magic link email')
-            })
+          const url = buildMagicLinkUrl({ context: applicationContext, options, req, token })
+          const emailConfig = resolveEmailConfig(options, applicationContext)
+          const language = resolveRequestLanguage(req, emailConfig.branding?.locale)
+          const firstName = typeof user.firstName === 'string' ? user.firstName : undefined
 
-          return Response.json({ success: true })
+          const { html, subject, text } = await buildMagicLinkEmail(options, {
+            context: applicationContext,
+            email: String(user.email),
+            language,
+            recipientName: firstName,
+            url,
+          })
+
+          // Awaited on purpose: v0.2.0 fired this off with `void`, which lets a
+          // serverless runtime freeze the function before the mail was sent.
+          await payload.sendEmail({
+            from: resolveEmailFrom(emailConfig),
+            html,
+            subject,
+            text,
+            to: String(user.email),
+          })
+
+          payload.logger.info({ userId }, 'Magic link sent')
         } catch (error) {
-          payload.logger.error({ err: error }, 'Magic link request failed')
-          // Always return 200 to prevent email enumeration
-          return Response.json({ success: true })
+          // Never surface mail/database failures: the response must stay
+          // identical for every input.
+          payload.logger.error({ email, err: error }, 'Magic link request failed')
         }
+
+        return authJson(GENERIC_MAGIC_LINK_RESPONSE)
       },
       method: 'post',
       path: '/auth/magic-link/request',
@@ -171,135 +198,122 @@ export function createMagicLinkEndpoints(options: ResolvedAuthPluginOptions): En
       handler: async (req: PayloadRequest) => {
         const { payload } = req
 
-        let body: { token?: string }
+        const ipLimit = await consumeRateLimit({
+          collection: options.rateLimitSlug,
+          identifier: `magic-link:verify:${getClientIdentifier(req)}`,
+          max: options.rateLimit.magicLinkVerifyPerIp.max,
+          payload,
+          req,
+          windowSeconds: options.rateLimit.magicLinkVerifyPerIp.windowSeconds,
+        })
+
+        if (options.rateLimit.enabled && !ipLimit.allowed) {
+          return authJson(
+            { error: 'Too many requests. Please try again later.' },
+            { headers: rateLimitHeaders(ipLimit), status: 429 },
+          )
+        }
+
+        let body: { token?: unknown }
         try {
-          body = await req.json!()
+          body = (await req.json!()) as { token?: unknown }
         } catch {
-          return Response.json({ error: 'Invalid request body' }, { status: 400 })
+          return authJson({ error: 'Invalid request body' }, { status: 400 })
         }
 
-        const { token } = body
-
-        if (!token) {
-          return Response.json({ error: 'Token is required' }, { status: 400 })
+        const tokenError = validateToken(body?.token, 'token')
+        if (tokenError) {
+          return authJson({ error: tokenError }, { status: 400 })
         }
+
+        const token = body.token as string
 
         try {
-          // Verify magic link token
           const claims = await verifyMagicLinkToken(token)
 
-          // One-time-use enforcement: reject if a session was already created
-          // for this token's JTI (i.e. the token has already been used).
-          const usedCheck = await asLoosePayload(payload).find({
-            collection: options.sessionsSlug,
-            depth: 0,
-            limit: 1,
-            where: { magicLinkTokenId: { equals: claims.jti } },
+          // Atomic, single-use consumption. The conditional update only matches
+          // a token that is unconsumed and unexpired, so two parallel clicks on
+          // the same link cannot both create a session — and the link stays
+          // dead after a logout, unlike v0.2.0 where the one-time flag lived on
+          // the session document.
+          const consumed = await payload.db.updateOne({
+            collection: options.magicLinkTokensSlug as never,
+            data: { consumedAt: new Date().toISOString() },
+            req,
+            where: {
+              and: [
+                { tokenHash: { equals: hashToken(token) } },
+                { consumedAt: { exists: false } },
+                { expiresAt: { greater_than: new Date().toISOString() } },
+              ],
+            } as never,
           })
-          if (usedCheck.docs[0]) {
+
+          const record = consumed as {
+            email?: string
+            user?: { id: number | string } | number | string
+          } | null
+
+          if (!record) {
             payload.logger.warn(
               { jti: claims.jti },
-              'Magic link replay attempt rejected - token already used',
+              'Magic link rejected: unknown, used or expired',
             )
-            return Response.json({ error: 'Invalid or expired magic link' }, { status: 401 })
+            return authJson(GENERIC_MAGIC_LINK_ERROR, { status: 401 })
           }
 
-          // Find user by email
-          const result = await asLoosePayload(payload).find({
+          const userId =
+            typeof record.user === 'object' && record.user !== null ?
+              String(record.user.id)
+            : String(record.user)
+
+          const user = await asLoosePayload(payload).findByID({
+            id: userId,
             collection: options.usersSlug,
             depth: 1,
-            limit: 1,
-            where: { email: { equals: claims.email } },
           })
 
-          const user = result.docs[0]
-          if (!user) {
+          // Access rules may have changed between request and click.
+          const access = isLoginAllowedForUser({
+            email: String(user.email),
+            options,
+            user: user as unknown as Record<string, unknown>,
+          })
+
+          if (!access.allowed) {
             payload.logger.warn(
-              { email: claims.email },
-              'Magic link verification failed - user not found',
+              { reason: access.reason, userId },
+              'Magic link rejected by access rules',
             )
-            return Response.json({ error: 'User not found' }, { status: 404 })
+            return authJson(GENERIC_MAGIC_LINK_ERROR, { status: 401 })
           }
 
-          // Create session
-          const session = await createSession({
-            clientIp: getClientIp(req),
-            magicLinkTokenId: claims.jti,
+          const session = await issuePayloadSession({
             payload,
-            sessionsSlug: options.sessionsSlug,
-            tokenConfig: options.tokens,
-            user: {
-              id: String(user.id),
-              applicationContext: user.applicationContext as null | string | undefined,
-              email: user.email as string,
-            },
-            userAgent: req.headers?.get?.('user-agent') || undefined,
+            req,
+            userId,
             usersSlug: options.usersSlug,
           })
-
-          // Update last login — non-critical, do not await so a transient
-          // WriteConflict cannot cause a 401 for an already-successful login.
-          void asLoosePayload(payload)
-            .update({
-              id: String(user.id),
-              collection: options.usersSlug,
-              context: { skipHooks: true },
-              data: {
-                lastLoginAt: new Date().toISOString(),
-                lastLoginIp: getClientIp(req),
-              },
-            })
-            .catch((updateErr: unknown) => {
-              payload.logger.warn(
-                { err: updateErr, userId: user.id },
-                'Failed to update lastLoginAt (non-critical)',
-              )
-            })
 
           const needsOnboarding =
             options.enableOnboarding &&
             (!user.firstName || !user.lastName || !user.onboardingComplete)
 
           payload.logger.info(
-            {
-              clientIp: getClientIp(req),
-              email: user.email,
-              needsOnboarding,
-              userId: user.id,
-            },
+            { clientIp: getClientIp(req), userId },
             'Magic link verification successful',
           )
 
-          const headers = new Headers({ 'Content-Type': 'application/json' })
-          headers.append(
-            'Set-Cookie',
-            buildAuthCookieHeader(
-              'payload-token',
-              session.accessToken,
-              options.tokens.accessTokenLifetime,
-              options.cookieSecure,
-            ),
-          )
-          headers.append(
-            'Set-Cookie',
-            buildAuthCookieHeader(
-              'refresh-token',
-              session.refreshToken,
-              Math.floor((session.expiresAt.getTime() - Date.now()) / 1000),
-              options.cookieSecure,
-            ),
-          )
-
-          return new Response(
-            JSON.stringify({
+          return authJson(
+            {
               needsOnboarding,
-              user: { id: String(user.id), email: user.email },
-            }),
-            { headers, status: 200 },
+              user: { id: userId, email: user.email },
+            },
+            { cookies: [session.cookie], status: 200 },
           )
         } catch (error) {
-          payload.logger.error({ err: error }, 'Magic link verification failed')
-          return Response.json({ error: 'Invalid or expired magic link' }, { status: 401 })
+          payload.logger.warn({ err: error }, 'Magic link verification failed')
+          return authJson(GENERIC_MAGIC_LINK_ERROR, { status: 401 })
         }
       },
       method: 'post',
