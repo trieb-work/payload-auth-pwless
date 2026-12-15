@@ -32,7 +32,7 @@ import { findRpIDOriginMismatches } from './utilities/webauthnRP.js'
  * session model:
  * - WebAuthn/passkey registration and login (usernameless, conditional UI)
  * - Single-use magic link email login
- * - Optional OAuth social login (Google, Facebook)
+ * - Optional OAuth social login (Google, Facebook, Microsoft Entra ID)
  * - Payload-native JWT sessions: same secret, `tokenExpiration`, `sessions`
  *   array, `payload-token` cookie attributes, refresh and logout
  * - German/English admin UI and transactional emails

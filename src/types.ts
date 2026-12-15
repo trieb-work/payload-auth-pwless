@@ -482,13 +482,36 @@ export interface PasswordLoginConfig {
 export interface OAuthProviderCredentials {
   clientId: string
   clientSecret: string
+  /**
+   * Per-provider override of {@link OAuthConfig.linkByEmail}. When set, it wins
+   * over the global option for this provider only, e.g. to trust e-mail
+   * addresses from your own single Microsoft Entra tenant while Google and
+   * Facebook stay strict. Falls back to `oauth.linkByEmail` when unset.
+   */
+  linkByEmail?: boolean
 }
 
 /**
- * OAuth configuration. Google and Facebook are supported out of the box.
- * Credentials fall back to the `GOOGLE_OAUTH_CLIENT_ID` /
+ * Microsoft identity platform (Microsoft Entra ID) credentials.
+ */
+export interface MicrosoftOAuthCredentials extends OAuthProviderCredentials {
+  /**
+   * The directory (tenant) the app is registered in: a tenant ID (GUID) or a
+   * verified domain such as `contoso.onmicrosoft.com`. Falls back to
+   * `MICROSOFT_OAUTH_TENANT_ID`. The multi-tenant aliases `common`,
+   * `organizations` and `consumers` are rejected at startup: they let accounts
+   * from any tenant (or personal accounts) reach your callback. Prefer the
+   * tenant GUID; only a GUID allows the plugin to pin the token's `tid`.
+   */
+  tenantId?: string
+}
+
+/**
+ * OAuth configuration. Google, Facebook and Microsoft (Entra ID) are supported
+ * out of the box. Credentials fall back to the `GOOGLE_OAUTH_CLIENT_ID` /
  * `GOOGLE_OAUTH_CLIENT_SECRET` / `FACEBOOK_OAUTH_CLIENT_ID` /
- * `FACEBOOK_OAUTH_CLIENT_SECRET` env vars.
+ * `FACEBOOK_OAUTH_CLIENT_SECRET` / `MICROSOFT_OAUTH_CLIENT_ID` /
+ * `MICROSOFT_OAUTH_CLIENT_SECRET` / `MICROSOFT_OAUTH_TENANT_ID` env vars.
  */
 export interface OAuthConfig {
   /**
@@ -514,13 +537,14 @@ export interface OAuthConfig {
    * linked to an account can log in via OAuth; link them from a trusted place
    * (an admin, a migration) or opt in here. Even when enabled, the identity is
    * linked **after** the access rules and `allowUser` accepted the login, never
-   * before.
+   * before. Each provider can override this with its own `linkByEmail`.
    * @default false
    */
   linkByEmail?: boolean
   providers?: {
     facebook?: OAuthProviderCredentials
     google?: OAuthProviderCredentials
+    microsoft?: MicrosoftOAuthCredentials
   }
 }
 
@@ -1101,7 +1125,74 @@ export function resolveConfiguredOAuthProviders(oauth: OAuthConfig | undefined):
   ) {
     providers.push('facebook')
   }
+  if (resolveMicrosoftCredentials(oauth)) {
+    providers.push('microsoft')
+  }
   return providers
+}
+
+const MICROSOFT_MULTI_TENANT_ALIASES = ['common', 'consumers', 'organizations']
+const TENANT_GUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+const TENANT_DOMAIN =
+  /^(?=.{3,253}$)[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$/i
+
+/**
+ * Checks a Microsoft Entra tenant identifier. Returns the normalised value, or
+ * throws for the multi-tenant aliases and anything that is neither a GUID nor
+ * a domain name.
+ */
+export function assertValidMicrosoftTenant(tenantId: string): string {
+  const value = tenantId.trim()
+
+  if (MICROSOFT_MULTI_TENANT_ALIASES.includes(value.toLowerCase())) {
+    throw new Error(
+      `[payload-auth-pwless] oauth.providers.microsoft.tenantId "${value}" is not allowed: ` +
+        'multi-tenant endpoints accept accounts from any organization. Use your tenant ID (GUID) ' +
+        'or a verified tenant domain.',
+    )
+  }
+
+  if (!TENANT_GUID.test(value) && !TENANT_DOMAIN.test(value)) {
+    throw new Error(
+      '[payload-auth-pwless] oauth.providers.microsoft.tenantId must be a tenant ID (GUID) or a ' +
+        'verified tenant domain such as "example.onmicrosoft.com".',
+    )
+  }
+
+  return value
+}
+
+/**
+ * Resolves the Microsoft credentials from plugin options with env var
+ * fallbacks. Returns `null` when the provider is not configured (no client ID
+ * or secret). Throws when it is configured with a missing or unsafe tenant.
+ */
+export function resolveMicrosoftCredentials(
+  oauth: OAuthConfig | undefined,
+): MicrosoftOAuthCredentials | null {
+  const config = oauth?.providers?.microsoft
+  const clientId = config?.clientId || process.env.MICROSOFT_OAUTH_CLIENT_ID
+  const clientSecret = config?.clientSecret || process.env.MICROSOFT_OAUTH_CLIENT_SECRET
+
+  if (!clientId || !clientSecret) {
+    return null
+  }
+
+  const tenantId = config?.tenantId || process.env.MICROSOFT_OAUTH_TENANT_ID
+
+  if (!tenantId) {
+    throw new Error(
+      '[payload-auth-pwless] Microsoft OAuth needs a tenant: set oauth.providers.microsoft.tenantId ' +
+        'or MICROSOFT_OAUTH_TENANT_ID (tenant ID GUID or verified domain).',
+    )
+  }
+
+  return {
+    clientId,
+    clientSecret,
+    linkByEmail: config?.linkByEmail,
+    tenantId: assertValidMicrosoftTenant(tenantId),
+  }
 }
 
 /**
@@ -1165,6 +1256,10 @@ export function resolveOptions(opts: PayloadAuthPluginConfig = {}): ResolvedAuth
   const contextNames = Object.keys(contexts)
 
   const enableOAuth = opts.enableOAuth ?? false
+  if (enableOAuth) {
+    // Fail at startup on a missing or multi-tenant Microsoft tenant.
+    resolveMicrosoftCredentials(opts.oauth)
+  }
   const enableWebAuthn = opts.enableWebAuthn ?? true
   const defaultContext = opts.defaultContext ?? contextNames[0]
 

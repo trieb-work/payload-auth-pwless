@@ -1,5 +1,6 @@
 import type { PayloadRequest } from 'payload'
 
+import { exportJWK, generateKeyPair, SignJWT } from 'jose'
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
 
 import { createMockPayload } from '../../tests/helpers/mockPayload.js'
@@ -561,6 +562,298 @@ describe('OAuth account creation hardening', () => {
       // Non-vacuous: the rejection itself is logged, just without the address.
       expect(calls.length).toBeGreaterThan(0)
       expect(JSON.stringify(calls)).not.toContain('member@example.com')
+    })
+  })
+})
+
+describe('Microsoft (Entra ID) provider', () => {
+  const TENANT = '11111111-2222-3333-4444-555555555555'
+  const OTHER_TENANT = '99999999-8888-7777-6666-555555555555'
+  const OID = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'
+  const CLIENT_ID = 'ms-client-id'
+  const providerId = `${TENANT}.${OID}`
+
+  let privateKey: CryptoKey
+  let jwks: { keys: unknown[] }
+
+  beforeAll(async () => {
+    const pair = await generateKeyPair('RS256')
+    privateKey = pair.privateKey
+    jwks = { keys: [{ ...(await exportJWK(pair.publicKey)), alg: 'RS256', kid: 'k1', use: 'sig' }] }
+  })
+
+  function msOptions(
+    microsoft: Record<string, unknown> = {},
+    oauth: Record<string, unknown> = {},
+    extra: Parameters<typeof resolveOptions>[0] = {},
+  ) {
+    return resolveOptions({
+      enableOAuth: true,
+      oauth: {
+        providers: {
+          google: { clientId: 'g-id', clientSecret: 'g-secret' },
+          microsoft: {
+            clientId: CLIENT_ID,
+            clientSecret: 'ms-secret',
+            tenantId: TENANT,
+            ...microsoft,
+          },
+        },
+        ...oauth,
+      } as never,
+      serverURL: 'http://localhost:3006',
+      ...extra,
+    })
+  }
+
+  async function idToken(nonce: string, claims: Record<string, unknown> = {}, expSeconds = 300) {
+    const tid = (claims.tid as string | undefined) ?? TENANT
+    return new SignJWT({
+      name: 'Member',
+      email: 'member@example.com',
+      nonce,
+      oid: OID,
+      tid: TENANT,
+      ...claims,
+    })
+      .setProtectedHeader({ alg: 'RS256', kid: 'k1' })
+      .setIssuer(
+        (claims.iss as string | undefined) ?? `https://login.microsoftonline.com/${tid}/v2.0`,
+      )
+      .setAudience((claims.aud as string | undefined) ?? CLIENT_ID)
+      .setIssuedAt()
+      .setExpirationTime(Math.floor(Date.now() / 1000) + expSeconds)
+      .sign(privateKey)
+  }
+
+  async function initiate(options: ReturnType<typeof resolveOptions>) {
+    const { payload, store } = createMockPayload()
+    const endpoints = createOAuthEndpoints(options)
+    const req = {
+      headers: new Headers({ host: 'localhost:3006' }),
+      payload,
+      routeParams: { provider: 'microsoft' },
+      url: 'http://localhost:3006/api/auth/oauth/microsoft',
+    } as unknown as PayloadRequest
+    const response = await endpoints[0].handler(req)
+
+    return { endpoints, payload, response, store }
+  }
+
+  async function runCallback(args: {
+    claims?: Record<string, unknown>
+    expSeconds?: number
+    idTokenOverride?: string
+    options: ReturnType<typeof resolveOptions>
+    users?: Record<string, unknown>[]
+  }) {
+    const { endpoints, payload, response: start, store } = await initiate(args.options)
+    const location = new URL(start.headers.get('Location')!)
+    const state = location.searchParams.get('state')!
+    const token =
+      args.idTokenOverride ??
+      (await idToken(location.searchParams.get('nonce')!, args.claims, args.expSeconds))
+
+    for (const user of args.users ?? []) {
+      store.users.push(user as never)
+    }
+
+    const fetchMock = vi.fn(async (input: unknown, init?: { body?: URLSearchParams }) => {
+      const url = String(input)
+
+      if (url.endsWith('/oauth2/v2.0/token')) {
+        fetchMock.tokenRequest = { body: init?.body, url }
+        return new Response(JSON.stringify({ access_token: 'unused', id_token: token }), {
+          headers: { 'content-type': 'application/json' },
+          status: 200,
+        })
+      }
+
+      if (url.endsWith('/discovery/v2.0/keys')) {
+        return new Response(JSON.stringify(jwks), {
+          headers: { 'content-type': 'application/json' },
+          status: 200,
+        })
+      }
+
+      throw new Error(`unexpected fetch ${url}`)
+    }) as { tokenRequest?: { body?: URLSearchParams; url: string } } & ReturnType<typeof vi.fn>
+
+    vi.stubGlobal('fetch', fetchMock)
+
+    const callbackReq = {
+      headers: new Headers({ cookie: nonceCookieHeader(start), host: 'localhost:3006' }),
+      payload,
+      routeParams: { provider: 'microsoft' },
+      url: `http://localhost:3006/api/auth/oauth/microsoft/callback?code=code&state=${encodeURIComponent(state)}`,
+    } as unknown as PayloadRequest
+
+    const response = await endpoints[1].handler(callbackReq)
+
+    return { fetchMock, response, store }
+  }
+
+  const sessionCookie = (response: Response) =>
+    response.headers.getSetCookie().some((entry) => entry.startsWith('payload-token='))
+
+  const linked = {
+    id: 'user-1',
+    email: 'member@example.com',
+    role: 'admin',
+    socialAccounts: [{ email: 'member@example.com', provider: 'microsoft', providerId }],
+  }
+
+  describe('authorize URL', () => {
+    it('redirects to the tenant-specific v2.0 endpoint with PKCE, state, nonce and scopes', async () => {
+      const { response } = await initiate(msOptions())
+      const location = new URL(response.headers.get('Location')!)
+
+      expect(location.origin + location.pathname).toBe(
+        `https://login.microsoftonline.com/${TENANT}/oauth2/v2.0/authorize`,
+      )
+      expect(location.searchParams.get('client_id')).toBe(CLIENT_ID)
+      expect(location.searchParams.get('response_type')).toBe('code')
+      expect(location.searchParams.get('response_mode')).toBe('query')
+      expect(location.searchParams.get('scope')).toBe('openid profile email')
+      expect(location.searchParams.get('redirect_uri')).toBe(
+        'http://localhost:3006/api/auth/oauth/microsoft/callback',
+      )
+      expect(location.searchParams.get('code_challenge_method')).toBe('S256')
+      expect(location.searchParams.get('code_challenge')).toBeTruthy()
+      expect(location.searchParams.get('state')).toBeTruthy()
+      expect(location.searchParams.get('nonce')).toBeTruthy()
+      expect(
+        response.headers.getSetCookie().some((c) => c.startsWith('payload-auth-oauth-state=')),
+      ).toBe(true)
+    })
+
+    it('returns 404 when Microsoft is not configured', async () => {
+      const options = resolveOptions({ enableOAuth: true, serverURL: 'http://localhost:3006' })
+      const { response } = await initiate(options)
+      expect(response.status).toBe(404)
+    })
+  })
+
+  describe('callback', () => {
+    it('signs in a linked identity, redeeming the code with client secret and PKCE verifier', async () => {
+      const { fetchMock, response } = await runCallback({
+        options: msOptions({}, {}, { access: { allowedRoles: ['admin'] } }),
+        users: [{ ...linked }],
+      })
+
+      expect(response.headers.get('Location')).not.toContain('error=')
+      expect(sessionCookie(response)).toBe(true)
+
+      const body = fetchMock.tokenRequest!.body!
+      expect(fetchMock.tokenRequest!.url).toBe(
+        `https://login.microsoftonline.com/${TENANT}/oauth2/v2.0/token`,
+      )
+      expect(body.get('grant_type')).toBe('authorization_code')
+      expect(body.get('client_secret')).toBe('ms-secret')
+      expect(body.get('code_verifier')).toBeTruthy()
+    })
+
+    it('rejects an unknown user with the generic not_allowed error', async () => {
+      const { response, store } = await runCallback({
+        options: msOptions({}, {}, { access: { allowedRoles: ['admin'] } }),
+      })
+
+      expect(response.headers.get('Location')).toContain('error=not_allowed')
+      expect(sessionCookie(response)).toBe(false)
+      expect(store.users).toHaveLength(0)
+    })
+
+    it.each([
+      ['wrong tid', { tid: OTHER_TENANT }, 300],
+      ['wrong aud', { aud: 'another-app' }, 300],
+      ['wrong iss', { iss: `https://login.microsoftonline.com/${OTHER_TENANT}/v2.0` }, 300],
+      ['expired', {}, -3600],
+      ['wrong nonce', { nonce: 'not-the-one' }, 300],
+    ])('rejects a token with %s', async (_label, claims, expSeconds) => {
+      const { response } = await runCallback({
+        claims: claims as Record<string, unknown>,
+        expSeconds,
+        options: msOptions({}, {}, { access: { allowedRoles: ['admin'] } }),
+        users: [{ ...linked }],
+      })
+
+      expect(response.headers.get('Location')).toContain('error=oauth_failed')
+      expect(sessionCookie(response)).toBe(false)
+    })
+
+    it('rejects a callback without an ID token', async () => {
+      const { response } = await runCallback({
+        idTokenOverride: '',
+        options: msOptions({}, {}, { access: { allowedRoles: ['admin'] } }),
+        users: [{ ...linked }],
+      })
+
+      expect(response.headers.get('Location')).toContain('error=oauth_failed')
+    })
+
+    it('does not link an existing account by email by default', async () => {
+      const { response, store } = await runCallback({
+        options: msOptions({}, {}, { access: { allowedRoles: ['admin'] } }),
+        users: [{ ...linked, socialAccounts: [] }],
+      })
+
+      expect(response.headers.get('Location')).toContain('error=not_allowed')
+      expect(store.users[0].socialAccounts).toEqual([])
+    })
+  })
+
+  describe('per-provider linkByEmail', () => {
+    const existing = { ...linked, socialAccounts: [] }
+    const access = { access: { allowedRoles: ['admin'] } }
+
+    it('links a tenant member by email when only Microsoft opts in', async () => {
+      const { response, store } = await runCallback({
+        options: msOptions({ linkByEmail: true }, {}, access),
+        users: [{ ...existing }],
+      })
+
+      expect(sessionCookie(response)).toBe(true)
+      expect(store.users[0].socialAccounts).toEqual([
+        { email: 'member@example.com', provider: 'microsoft', providerId },
+      ])
+    })
+
+    it('the provider setting wins over a global opt-in', async () => {
+      const { response, store } = await runCallback({
+        options: msOptions({ linkByEmail: false }, { linkByEmail: true }, access),
+        users: [{ ...existing }],
+      })
+
+      expect(response.headers.get('Location')).toContain('error=not_allowed')
+      expect(store.users[0].socialAccounts).toEqual([])
+    })
+
+    it('does not enable linking for other providers', async () => {
+      const options = msOptions({ linkByEmail: true }, {}, access)
+      expect(options.oauth.linkByEmail).toBe(false)
+    })
+
+    it('never links a guest or domain-configured tenant without xms_edov', async () => {
+      const guest = await runCallback({
+        claims: { idp: 'https://sts.windows.net/other/' },
+        options: msOptions({ linkByEmail: true }, {}, access),
+        users: [{ ...existing }],
+      })
+      expect(sessionCookie(guest.response)).toBe(false)
+      expect(guest.store.users[0].socialAccounts).toEqual([])
+
+      const domain = await runCallback({
+        options: msOptions({ linkByEmail: true, tenantId: 'example.onmicrosoft.com' }, {}, access),
+        users: [{ ...existing }],
+      })
+      expect(sessionCookie(domain.response)).toBe(false)
+
+      const verified = await runCallback({
+        claims: { xms_edov: true },
+        options: msOptions({ linkByEmail: true, tenantId: 'example.onmicrosoft.com' }, {}, access),
+        users: [{ ...existing }],
+      })
+      expect(sessionCookie(verified.response)).toBe(true)
     })
   })
 })

@@ -57,9 +57,34 @@ function providerLabel(provider: string): string {
       return 'Facebook'
     case 'google':
       return 'Google'
+    case 'microsoft':
+      return 'Microsoft'
     default:
       return provider.charAt(0).toUpperCase() + provider.slice(1)
   }
+}
+
+/**
+ * Microsoft's official four-square logo (Microsoft Learn: "Sign in with
+ * Microsoft branding guidelines", asset `ms-symbollockup_mssymbol_19.svg`).
+ * Unaltered, as the guidelines require.
+ */
+function MicrosoftLogo() {
+  return (
+    <svg
+      aria-hidden="true"
+      data-testid="microsoft-logo"
+      height="21"
+      viewBox="0 0 21 21"
+      width="21"
+      xmlns="http://www.w3.org/2000/svg"
+    >
+      <rect fill="#f25022" height="9" width="9" x="1" y="1" />
+      <rect fill="#00a4ef" height="9" width="9" x="1" y="11" />
+      <rect fill="#7fba00" height="9" width="9" x="11" y="1" />
+      <rect fill="#ffb900" height="9" width="9" x="11" y="11" />
+    </svg>
+  )
 }
 
 export function AdminLoginButtons(props: AdminLoginButtonsProps) {
@@ -147,13 +172,21 @@ export function AdminLoginButtons(props: AdminLoginButtonsProps) {
             key={provider}
             style={{
               cursor: 'pointer',
-              display: 'block',
+              display: provider === 'microsoft' ? 'flex' : 'block',
+              ...(provider === 'microsoft' ?
+                { alignItems: 'center', gap: '0.5rem', justifyContent: 'center' }
+              : {}),
               textAlign: 'center',
               textDecoration: 'none',
               width: '100%',
             }}
           >
-            {providerLabel(provider)}
+            {provider === 'microsoft' ?
+              <>
+                <MicrosoftLogo />
+                {t('payloadAuthPlugin:oauth.signInWithMicrosoft')}
+              </>
+            : providerLabel(provider)}
           </a>
         ))}
       </div>

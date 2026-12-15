@@ -38,6 +38,9 @@ export const pluginTranslations = {
         submit: 'Anmeldelink senden',
         submitting: 'Wird gesendet …',
       },
+      oauth: {
+        signInWithMicrosoft: 'Mit Microsoft anmelden',
+      },
       passkey: {
         added: 'Passkey gespeichert. Ab jetzt melden Sie sich ohne E-Mail an.',
         addFailed: 'Der Passkey konnte nicht gespeichert werden.',
@@ -100,6 +103,9 @@ export const pluginTranslations = {
         sent: 'Link is on its way – please check your inbox.',
         submit: 'Send login link',
         submitting: 'Sending …',
+      },
+      oauth: {
+        signInWithMicrosoft: 'Sign in with Microsoft',
       },
       passkey: {
         added: 'Passkey saved. You can now sign in without an email.',

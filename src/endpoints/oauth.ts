@@ -4,10 +4,17 @@ import { createHash, randomBytes, timingSafeEqual } from 'crypto'
 
 import type { MagicLinkAllowUserArgs, ResolvedAuthPluginOptions } from '../types.js'
 
+import { resolveMicrosoftCredentials } from '../types.js'
 import { evaluateAccess } from '../utilities/access.js'
 import { authJson, getRequestCookie } from '../utilities/cookies.js'
 import { getClientIp } from '../utilities/getClientIp.js'
 import { asLoosePayload } from '../utilities/loosePayload.js'
+import {
+  deriveOidcNonce,
+  microsoftAuthorizationUrl,
+  microsoftTokenUrl,
+  verifyMicrosoftIdToken,
+} from '../utilities/microsoftIdToken.js'
 import { issuePayloadSession } from '../utilities/nativeSession.js'
 import { generateUnusablePassword } from '../utilities/passwords.js'
 import { emailReference } from '../utilities/rateLimiter.js'
@@ -66,11 +73,16 @@ interface OAuthProviderConfig {
   authorizationUrl: string
   clientId: string
   clientSecret: string
+  /**
+   * Set for OpenID Connect providers whose identity comes from the validated ID
+   * token of the token response instead of a user-info request.
+   */
+  oidcTenantId?: string
   scopes: string[]
   /** Whether the provider returns a verifiable `email_verified` claim. */
   supportsPKCE: boolean
   tokenUrl: string
-  userInfoUrl: string
+  userInfoUrl?: string
 }
 
 /**
@@ -121,13 +133,38 @@ function getProviderConfig(
         userInfoUrl: 'https://www.googleapis.com/oauth2/v3/userinfo',
       }
     }
+    case 'microsoft': {
+      const credentials = resolveMicrosoftCredentials(options.oauth)
+      if (!credentials?.tenantId) {
+        return null
+      }
+      return {
+        authorizationUrl: microsoftAuthorizationUrl(credentials.tenantId),
+        clientId: credentials.clientId,
+        clientSecret: credentials.clientSecret,
+        oidcTenantId: credentials.tenantId,
+        scopes: ['openid', 'profile', 'email'],
+        supportsPKCE: true,
+        tokenUrl: microsoftTokenUrl(credentials.tenantId),
+      }
+    }
     default:
       return null
   }
 }
 
+/**
+ * Whether a verified provider email may link to an existing account: the
+ * provider's own `linkByEmail` wins over the global `oauth.linkByEmail`.
+ */
+function linkByEmailEnabled(provider: string, options: ResolvedAuthPluginOptions): boolean {
+  const providers = options.oauth.providers as
+    Record<string, { linkByEmail?: boolean } | undefined> | undefined
+  return providers?.[provider]?.linkByEmail ?? options.oauth.linkByEmail
+}
+
 interface OAuthProfile {
-  email: string
+  email?: string
   /**
    * Whether the provider *verified* the address. Only a verified address may be
    * used to link a social identity to an existing account.
@@ -145,6 +182,10 @@ async function fetchOAuthProfile(
   accessToken: string,
   config: OAuthProviderConfig,
 ): Promise<OAuthProfile> {
+  if (!config.userInfoUrl) {
+    throw new Error(`Provider ${provider} has no user info endpoint`)
+  }
+
   const response = await fetch(config.userInfoUrl, {
     headers: { Authorization: `Bearer ${accessToken}` },
   })
@@ -266,6 +307,12 @@ export function createOAuthEndpoints(options: ResolvedAuthPluginOptions): Endpoi
           params.set('code_challenge_method', 'S256')
         }
 
+        if (config.oidcTenantId) {
+          // OpenID Connect: the ID token must echo this nonce.
+          params.set('nonce', deriveOidcNonce(nonce))
+          params.set('response_mode', 'query')
+        }
+
         // Built by hand instead of `Response.redirect` because a constructed
         // redirect has immutable headers and could not carry the nonce cookie.
         return redirectResponse(`${config.authorizationUrl}?${params.toString()}`, [
@@ -364,13 +411,39 @@ export function createOAuthEndpoints(options: ResolvedAuthPluginOptions): Endpoi
           }
 
           const tokenData = await tokenResponse.json()
-          const accessToken = tokenData.access_token
 
-          if (typeof accessToken !== 'string' || !accessToken) {
-            throw new Error('Token exchange returned no access token')
+          let profile: OAuthProfile
+
+          if (config.oidcTenantId) {
+            // The identity comes from the ID token that the token endpoint
+            // returned over TLS; it is still fully validated (signature, iss,
+            // aud, tid, exp/nbf, nonce). No access token is used.
+            if (typeof tokenData.id_token !== 'string' || !tokenData.id_token) {
+              throw new Error('Token exchange returned no ID token')
+            }
+
+            const identity = await verifyMicrosoftIdToken({
+              clientId: config.clientId,
+              expectedNonce: deriveOidcNonce(stateData.nonce ?? ''),
+              idToken: tokenData.id_token,
+              tenantId: config.oidcTenantId,
+            })
+
+            profile = {
+              name: identity.name,
+              email: identity.email,
+              emailVerified: identity.emailVerified,
+              providerId: identity.providerId,
+            }
+          } else {
+            const accessToken = tokenData.access_token
+
+            if (typeof accessToken !== 'string' || !accessToken) {
+              throw new Error('Token exchange returned no access token')
+            }
+
+            profile = await fetchOAuthProfile(provider, accessToken, config)
           }
-
-          const profile = await fetchOAuthProfile(provider, accessToken, config)
 
           if (typeof profile.email !== 'string' || !profile.email) {
             payload.logger.warn({ provider }, 'OAuth profile without email rejected')
@@ -411,10 +484,10 @@ export function createOAuthEndpoints(options: ResolvedAuthPluginOptions): Endpoi
             if (candidate) {
               // Linking on a provider-verified email is an account takeover
               // vector (recycled addresses, workspace domains), so it is opt-in.
-              if (!options.oauth.linkByEmail) {
+              if (!linkByEmailEnabled(provider, options)) {
                 payload.logger.warn(
                   { emailRef, provider, userId: String(candidate.id) },
-                  'OAuth login rejected: an account with this email exists but is not linked to this provider (oauth.linkByEmail is off)',
+                  'OAuth login rejected: an account with this email exists but is not linked to this provider (linkByEmail is off for this provider)',
                 )
                 return failureRedirect(req, 'not_allowed')
               }

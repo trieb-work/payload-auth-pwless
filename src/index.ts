@@ -2,7 +2,7 @@
  * @trieb.work/payload-auth-pwless — Passwordless authentication for Payload CMS.
  *
  * WebAuthn/passkeys · magic link email login · optional OAuth (Google,
- * Facebook) · Payload-native JWT sessions with an HttpOnly cookie ·
+ * Facebook, Microsoft Entra ID) · Payload-native JWT sessions with an HttpOnly cookie ·
  * German/English admin UI and emails.
  *
  * @example
@@ -64,6 +64,7 @@ export type {
   MagicLinkConfig,
   MagicLinkEmailArgs,
   MagicLinkEmailConfig,
+  MicrosoftOAuthCredentials,
   OAuthConfig,
   OAuthProviderCredentials,
   PasswordLoginConfig,
