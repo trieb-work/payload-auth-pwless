@@ -14,8 +14,10 @@ import { createRemoteJWKSet, jwtVerify } from 'jose'
  * - ID token claims reference: `aud` = app ID, `iss` ends in `/v2.0` and
  *   contains the tenant GUID, `tid`, `oid`, `nonce`, `nbf`/`exp`.
  * - OpenID configuration: issuer `https://login.microsoftonline.com/{tenantid}/v2.0`,
- *   keys at `https://login.microsoftonline.com/common/discovery/v2.0/keys`,
- *   signing algorithm RS256.
+ *   keys at `https://login.microsoftonline.com/{tenant}/discovery/v2.0/keys`,
+ *   signing algorithm RS256. The tenant-specific keys endpoint is used so that
+ *   only keys published for the configured tenant are accepted. Apps with a
+ *   custom signing key (claims-mapping policy) are not supported.
  */
 
 const LOGIN_HOST = 'https://login.microsoftonline.com'
@@ -25,7 +27,9 @@ const CONSUMER_TENANT_ID = '9188040d-6c67-4c5b-b112-36a304b66dad'
 
 const GUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
-export const MICROSOFT_JWKS_URL = `${LOGIN_HOST}/common/discovery/v2.0/keys`
+export function microsoftJwksUrl(tenantId: string): string {
+  return `${LOGIN_HOST}/${encodeURIComponent(tenantId)}/discovery/v2.0/keys`
+}
 
 export function microsoftAuthorizationUrl(tenantId: string): string {
   return `${LOGIN_HOST}/${encodeURIComponent(tenantId)}/oauth2/v2.0/authorize`
@@ -48,9 +52,11 @@ export interface MicrosoftIdentity {
   /** The `email` claim, only when present. Never `preferred_username` or `upn`. */
   email?: string
   /**
-   * Whether the address may be used to link to an existing account:
-   * the token carries `xms_edov: true` (domain owner verified), or the user is
-   * a member (not a guest) of the single tenant the app is pinned to by GUID.
+   * Whether the address may be used to link to an existing account or to
+   * create one: only when the token carries `xms_edov: true` (the tenant
+   * verified that the address's domain belongs to it). Microsoft documents the
+   * `email` claim as mutable and not suitable for authorization, so tenant
+   * membership alone is never enough.
    */
   emailVerified: boolean
   name?: string
@@ -60,11 +66,33 @@ export interface MicrosoftIdentity {
 
 type KeySet = Parameters<typeof jwtVerify>[1]
 
-let remoteKeys: KeySet | undefined
+const remoteKeys = new Map<string, KeySet>()
 
-function defaultKeySet(): KeySet {
-  remoteKeys ??= createRemoteJWKSet(new URL(MICROSOFT_JWKS_URL))
-  return remoteKeys
+function defaultKeySet(tenantId: string): KeySet {
+  let keys = remoteKeys.get(tenantId)
+
+  if (!keys) {
+    keys = createRemoteJWKSet(new URL(microsoftJwksUrl(tenantId)))
+    remoteKeys.set(tenantId, keys)
+  }
+
+  return keys
+}
+
+/**
+ * jose validation errors carry the decoded token payload (email, name, oid ...)
+ * as own properties. Reduce them to their code and failing claim so that the
+ * caller's logger never writes that PII.
+ */
+function sanitizeVerifyError(error: unknown): Error {
+  const { claim, code } = (error ?? {}) as { claim?: unknown; code?: unknown }
+  const parts = [typeof code === 'string' ? code : 'unknown']
+
+  if (typeof claim === 'string') {
+    parts.push(claim)
+  }
+
+  return new Error(`ID token rejected: ${parts.join(' ')}`)
 }
 
 function safeEqual(a: string, b: string): boolean {
@@ -120,13 +148,19 @@ export async function verifyMicrosoftIdToken(args: {
     throw new Error('ID token is from the personal account tenant')
   }
 
-  const { payload } = await jwtVerify(idToken, args.keySet ?? defaultKeySet(), {
-    algorithms: ['RS256'],
-    audience: clientId,
-    clockTolerance: 60,
-    issuer: `${LOGIN_HOST}/${tidClaim}/v2.0`,
-    requiredClaims: ['exp', 'iss', 'aud'],
-  })
+  let payload: JWTPayload
+
+  try {
+    ;({ payload } = await jwtVerify(idToken, args.keySet ?? defaultKeySet(tenantId), {
+      algorithms: ['RS256'],
+      audience: clientId,
+      clockTolerance: 60,
+      issuer: `${LOGIN_HOST}/${tidClaim}/v2.0`,
+      requiredClaims: ['exp', 'iss', 'aud'],
+    }))
+  } catch (error) {
+    throw sanitizeVerifyError(error)
+  }
 
   const nonce = stringClaim(payload, 'nonce')
 
@@ -143,16 +177,10 @@ export async function verifyMicrosoftIdToken(args: {
 
   const email = stringClaim(payload, 'email')
 
-  // A guest signed in with an external identity has an `idp` that differs from
-  // `iss`; its address is not controlled by the tenant.
-  const idp = stringClaim(payload, 'idp')
-  const isGuest = idp !== undefined && idp !== payload.iss
-  const tenantMember = configuredGuid && !isGuest
-
   return {
     name: stringClaim(payload, 'name'),
     email,
-    emailVerified: email !== undefined && (payload.xms_edov === true || tenantMember),
+    emailVerified: email !== undefined && payload.xms_edov === true,
     providerId: `${tid.toLowerCase()}.${oid.toLowerCase()}`,
   }
 }

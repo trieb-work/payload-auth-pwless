@@ -147,23 +147,23 @@ describe('verifyMicrosoftIdToken', () => {
   })
 
   describe('email trust', () => {
-    it('trusts the email of a member of the single tenant pinned by GUID', async () => {
-      expect((await verify(await sign())).emailVerified).toBe(true)
-    })
-
-    it('does not trust the email of a guest (idp differs from iss)', async () => {
-      const guest = await sign({ idp: 'https://sts.windows.net/other/' })
-      expect((await verify(guest)).emailVerified).toBe(false)
-    })
-
-    it('does not trust the email when the tenant is configured by domain, unless xms_edov', async () => {
+    it('does not trust the email of a tenant member without xms_edov', async () => {
+      expect((await verify(await sign())).emailVerified).toBe(false)
       expect((await verify(await sign(), 'example.onmicrosoft.com')).emailVerified).toBe(false)
+    })
+
+    it('trusts the email only when xms_edov is exactly true', async () => {
+      expect((await verify(await sign({ xms_edov: true }))).emailVerified).toBe(true)
       expect(
         (await verify(await sign({ xms_edov: true }), 'example.onmicrosoft.com')).emailVerified,
       ).toBe(true)
-      expect(
-        (await verify(await sign({ xms_edov: 'true' }), 'example.onmicrosoft.com')).emailVerified,
-      ).toBe(false)
+      expect((await verify(await sign({ xms_edov: 'true' }))).emailVerified).toBe(false)
+      expect((await verify(await sign({ xms_edov: 1 }))).emailVerified).toBe(false)
+    })
+
+    it('does not trust the email of a guest even with xms_edov absent', async () => {
+      const guest = await sign({ idp: 'https://sts.windows.net/other/' })
+      expect((await verify(guest)).emailVerified).toBe(false)
     })
 
     it('never falls back to preferred_username or upn', async () => {
@@ -172,6 +172,20 @@ describe('verifyMicrosoftIdToken', () => {
       )
       expect(identity.email).toBeUndefined()
       expect(identity.emailVerified).toBe(false)
+    })
+  })
+
+  describe('error sanitising', () => {
+    it('does not expose token claims through the thrown error', async () => {
+      const bad = await sign({ aud: 'another-app', email: 'secret@example.com' })
+      const error = (await verify(bad).catch((e: unknown) => e)) as Error & Record<string, unknown>
+
+      expect(error).toBeInstanceOf(Error)
+      expect(error.message).toContain('ID token rejected')
+      expect(error.payload).toBeUndefined()
+      expect((error.cause as { payload?: unknown } | undefined)?.payload).toBeUndefined()
+      expect(JSON.stringify(error)).not.toContain('secret@example.com')
+      expect(error.message).not.toContain('secret@example.com')
     })
   })
 })

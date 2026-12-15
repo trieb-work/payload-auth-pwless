@@ -156,11 +156,22 @@ function getProviderConfig(
 /**
  * Whether a verified provider email may link to an existing account: the
  * provider's own `linkByEmail` wins over the global `oauth.linkByEmail`.
+ *
+ * Microsoft fails closed: its `email` claim is documented as mutable and
+ * admin-settable, so only an explicit `providers.microsoft.linkByEmail: true`
+ * enables linking there. The global flag (typically opted into for Google's
+ * `email_verified`) does not apply to it.
  */
 function linkByEmailEnabled(provider: string, options: ResolvedAuthPluginOptions): boolean {
   const providers = options.oauth.providers as
     Record<string, { linkByEmail?: boolean } | undefined> | undefined
-  return providers?.[provider]?.linkByEmail ?? options.oauth.linkByEmail
+  const perProvider = providers?.[provider]?.linkByEmail
+
+  if (provider === 'microsoft') {
+    return perProvider === true
+  }
+
+  return perProvider ?? options.oauth.linkByEmail
 }
 
 interface OAuthProfile {
@@ -445,16 +456,12 @@ export function createOAuthEndpoints(options: ResolvedAuthPluginOptions): Endpoi
             profile = await fetchOAuthProfile(provider, accessToken, config)
           }
 
-          if (typeof profile.email !== 'string' || !profile.email) {
-            payload.logger.warn({ provider }, 'OAuth profile without email rejected')
-            return failureRedirect(req, 'email_missing')
-          }
-
-          const normalizedEmail = profile.email.toLowerCase().trim()
-          const emailRef = emailReference(payload.secret, normalizedEmail)
+          const profileEmail =
+            typeof profile.email === 'string' && profile.email ? profile.email : undefined
 
           // Match an already linked social identity first. This is the only
-          // match that is safe for an unverified email.
+          // match that is safe for an unverified email, and it does not need an
+          // email at all (a Microsoft member may have no `email` claim).
           const bySocial = await asLoosePayload(payload).find({
             collection: options.usersSlug,
             depth: 1,
@@ -465,13 +472,28 @@ export function createOAuthEndpoints(options: ResolvedAuthPluginOptions): Endpoi
             },
           })
 
+          // Without a provider email, the stored address of the linked account
+          // feeds the access rules.
+          const linkedEmail = bySocial.docs[0]?.email
+          const resolvedEmail =
+            profileEmail ??
+            (typeof linkedEmail === 'string' && linkedEmail ? linkedEmail : undefined)
+
+          if (!resolvedEmail) {
+            payload.logger.warn({ provider }, 'OAuth profile without email rejected')
+            return failureRedirect(req, 'email_missing')
+          }
+
+          const normalizedEmail = resolvedEmail.toLowerCase().trim()
+          const emailRef = emailReference(payload.secret, normalizedEmail)
+
           let user = bySocial.docs[0]
           // Set when the login matched an existing account only by its email
           // address; the provider identity is attached to it *after* the access
           // rules accepted the login (see below).
           let linkIdentity = false
 
-          if (!user && profile.emailVerified) {
+          if (!user && profile.emailVerified && profileEmail) {
             const byEmail = await asLoosePayload(payload).find({
               collection: options.usersSlug,
               depth: 1,

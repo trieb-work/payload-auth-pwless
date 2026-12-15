@@ -755,6 +755,7 @@ describe('Microsoft (Entra ID) provider', () => {
 
     it('rejects an unknown user with the generic not_allowed error', async () => {
       const { response, store } = await runCallback({
+        claims: { xms_edov: true },
         options: msOptions({}, {}, { access: { allowedRoles: ['admin'] } }),
       })
 
@@ -781,6 +782,29 @@ describe('Microsoft (Entra ID) provider', () => {
       expect(sessionCookie(response)).toBe(false)
     })
 
+    it('signs in a linked identity although the ID token has no email claim', async () => {
+      const { response } = await runCallback({
+        claims: { email: undefined },
+        options: msOptions({}, {}, { access: { allowedRoles: ['admin'] } }),
+        users: [{ ...linked }],
+      })
+
+      expect(response.headers.get('Location')).not.toContain('error=')
+      expect(sessionCookie(response)).toBe(true)
+    })
+
+    it('rejects an unlinked identity without an email claim', async () => {
+      const { response, store } = await runCallback({
+        claims: { email: undefined },
+        options: msOptions({}, {}, { access: { allowedRoles: ['admin'] } }),
+        users: [{ ...linked, socialAccounts: [] }],
+      })
+
+      expect(response.headers.get('Location')).toContain('error=email_missing')
+      expect(sessionCookie(response)).toBe(false)
+      expect(store.users[0].socialAccounts).toEqual([])
+    })
+
     it('rejects a callback without an ID token', async () => {
       const { response } = await runCallback({
         idTokenOverride: '',
@@ -793,6 +817,7 @@ describe('Microsoft (Entra ID) provider', () => {
 
     it('does not link an existing account by email by default', async () => {
       const { response, store } = await runCallback({
+        claims: { xms_edov: true },
         options: msOptions({}, {}, { access: { allowedRoles: ['admin'] } }),
         users: [{ ...linked, socialAccounts: [] }],
       })
@@ -806,8 +831,9 @@ describe('Microsoft (Entra ID) provider', () => {
     const existing = { ...linked, socialAccounts: [] }
     const access = { access: { allowedRoles: ['admin'] } }
 
-    it('links a tenant member by email when only Microsoft opts in', async () => {
+    it('links by email when only Microsoft opts in and the domain is verified (xms_edov)', async () => {
       const { response, store } = await runCallback({
+        claims: { xms_edov: true },
         options: msOptions({ linkByEmail: true }, {}, access),
         users: [{ ...existing }],
       })
@@ -820,6 +846,7 @@ describe('Microsoft (Entra ID) provider', () => {
 
     it('the provider setting wins over a global opt-in', async () => {
       const { response, store } = await runCallback({
+        claims: { xms_edov: true },
         options: msOptions({ linkByEmail: false }, { linkByEmail: true }, access),
         users: [{ ...existing }],
       })
@@ -828,12 +855,37 @@ describe('Microsoft (Entra ID) provider', () => {
       expect(store.users[0].socialAccounts).toEqual([])
     })
 
+    it('a global linkByEmail opt-in does not enable linking for Microsoft', async () => {
+      const { response, store } = await runCallback({
+        claims: { xms_edov: true },
+        options: msOptions({}, { linkByEmail: true }, access),
+        users: [{ ...existing }],
+      })
+
+      expect(response.headers.get('Location')).toContain('error=not_allowed')
+      expect(sessionCookie(response)).toBe(false)
+      expect(store.users[0].socialAccounts).toEqual([])
+    })
+
     it('does not enable linking for other providers', async () => {
       const options = msOptions({ linkByEmail: true }, {}, access)
       expect(options.oauth.linkByEmail).toBe(false)
     })
 
-    it('never links a guest or domain-configured tenant without xms_edov', async () => {
+    it('never links or creates for a tenant member without xms_edov, GUID or domain', async () => {
+      const member = await runCallback({
+        options: msOptions({ linkByEmail: true }, {}, access),
+        users: [{ ...existing }],
+      })
+      expect(sessionCookie(member.response)).toBe(false)
+      expect(member.store.users[0].socialAccounts).toEqual([])
+
+      const created = await runCallback({
+        options: msOptions({}, { autoCreateUsers: true }, access),
+      })
+      expect(created.response.headers.get('Location')).toContain('error=email_unverified')
+      expect(created.store.users).toHaveLength(0)
+
       const guest = await runCallback({
         claims: { idp: 'https://sts.windows.net/other/' },
         options: msOptions({ linkByEmail: true }, {}, access),

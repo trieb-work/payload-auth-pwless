@@ -87,6 +87,15 @@ function MicrosoftLogo() {
   )
 }
 
+/**
+ * Per-provider button content. Providers without an entry render their plain
+ * name; Microsoft's branding guidelines require its logo and a "Sign in with"
+ * label.
+ */
+const PROVIDER_BUTTONS: Record<string, { labelKey: string; Logo: () => React.JSX.Element }> = {
+  microsoft: { labelKey: 'payloadAuthPlugin:oauth.signInWithMicrosoft', Logo: MicrosoftLogo },
+}
+
 export function AdminLoginButtons(props: AdminLoginButtonsProps) {
   const {
     apiBase = DEFAULT_API_BASE,
@@ -164,31 +173,35 @@ export function AdminLoginButtons(props: AdminLoginButtonsProps) {
             : t('payloadAuthPlugin:passkey.loginButton')}
           </button>
         )}
-        {oauthProviders.map((provider) => (
-          <a
-            className="btn btn--style-secondary btn--size-medium"
-            data-testid={`admin-oauth-${provider}`}
-            href={oauthHref(provider)}
-            key={provider}
-            style={{
-              cursor: 'pointer',
-              display: provider === 'microsoft' ? 'flex' : 'block',
-              ...(provider === 'microsoft' ?
-                { alignItems: 'center', gap: '0.5rem', justifyContent: 'center' }
-              : {}),
-              textAlign: 'center',
-              textDecoration: 'none',
-              width: '100%',
-            }}
-          >
-            {provider === 'microsoft' ?
-              <>
-                <MicrosoftLogo />
-                {t('payloadAuthPlugin:oauth.signInWithMicrosoft')}
-              </>
-            : providerLabel(provider)}
-          </a>
-        ))}
+        {oauthProviders.map((provider) => {
+          const branded = PROVIDER_BUTTONS[provider]
+
+          return (
+            <a
+              className="btn btn--style-secondary btn--size-medium"
+              data-testid={`admin-oauth-${provider}`}
+              href={oauthHref(provider)}
+              key={provider}
+              style={{
+                alignItems: 'center',
+                cursor: 'pointer',
+                display: 'flex',
+                gap: '0.5rem',
+                justifyContent: 'center',
+                textAlign: 'center',
+                textDecoration: 'none',
+                width: '100%',
+              }}
+            >
+              {branded ?
+                <>
+                  <branded.Logo />
+                  {t(branded.labelKey)}
+                </>
+              : providerLabel(provider)}
+            </a>
+          )
+        })}
       </div>
     </div>
   )
