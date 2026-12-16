@@ -192,6 +192,39 @@ describe('beforeOperation guard: password endpoints', () => {
     ).rejects.toMatchObject({ status: 403 })
   })
 
+  it.each([
+    ['a Next basePath', 'http://localhost:3006/app/api/graphql'],
+    ['a trailing slash', 'http://localhost:3006/api/graphql/'],
+  ])('rejects the GraphQL first-user create behind %s', async (_label, url) => {
+    const h = harness()
+    h.store.users.length = 0
+
+    await expect(run(disabled, 'create', resetRequest(h, '10.0.0.1', url))).rejects.toMatchObject({
+      status: 403,
+    })
+  })
+
+  it('treats req.payloadAPI === GraphQL as a GraphQL request whatever the path', async () => {
+    const h = harness()
+    h.store.users.length = 0
+    const req = resetRequest(h, '10.0.0.1', 'http://localhost:3006/somewhere/else')
+    ;(req as { payloadAPI?: string }).payloadAPI = 'GraphQL'
+
+    await expect(run(disabled, 'create', req)).rejects.toMatchObject({ status: 403 })
+  })
+
+  it('rejects the REST first-register route with a trailing slash', async () => {
+    const h = harness()
+
+    await expect(
+      run(
+        disabled,
+        'create',
+        resetRequest(h, '10.0.0.1', 'http://localhost:3006/api/users/first-register/'),
+      ),
+    ).rejects.toMatchObject({ status: 403 })
+  })
+
   it('lets an anonymous GraphQL create through once a user exists', async () => {
     const h = harness()
 
