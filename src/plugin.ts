@@ -312,6 +312,8 @@ function mergeI18n(config: Config): Config['i18n'] {
   } as unknown as Config['i18n']
 }
 
+type AdminViews = NonNullable<NonNullable<Config['admin']>['components']>['views']
+
 function injectAdminComponents(
   admin: Config['admin'],
   options: ResolvedAuthPluginOptions,
@@ -320,26 +322,74 @@ function injectAdminComponents(
 
   const beforeLogin = [...(admin?.components?.beforeLogin || [])]
   const afterLogin = [...(admin?.components?.afterLogin || [])]
+  const beforeDashboard = [...(admin?.components?.beforeDashboard || [])]
 
   if (options.enableMagicLink) {
     beforeLogin.push({
       clientProps: {
+        apiBase: options.clientApiBase,
         context: options.adminUI.context,
+        promptAfterLogin: options.webauthn.promptAfterLogin,
         redirectPath,
+        showPasskey: options.enableWebAuthn,
       },
       path: '@trieb.work/payload-auth-pwless/client#AdminMagicLinkLogin',
     })
   }
 
-  if (options.enableWebAuthn || options.adminUI.oauthProviders.length > 0) {
+  // Payload renders its email/password form, the "Forgot password?" link and the
+  // create-first-user page whenever the local strategy is registered. With
+  // password login off those only lead to `403`s, so remove them from the UI.
+  const views: Record<string, unknown> = { ...admin?.components?.views }
+
+  if (!options.passwordLogin.enabled) {
+    beforeLogin.push({ path: '@trieb.work/payload-auth-pwless/client#PasswordLoginDisabled' })
+
+    // An app that customised these views keeps its own.
+    for (const [key, variant] of [
+      ['forgot', 'forgot'],
+      ['createFirstUser', 'createFirstUser'],
+    ] as const) {
+      if (!views[key]) {
+        views[key] = {
+          Component: {
+            clientProps: { variant },
+            path: '@trieb.work/payload-auth-pwless/client#PasswordLoginDisabledView',
+          },
+          path: variant === 'forgot' ? '/forgot' : '/create-first-user',
+        }
+      }
+    }
+  }
+
+  // `AdminMagicLinkLogin` already renders the passkey button (and the autofill)
+  // whenever magic links are on, so the button group only adds its own passkey
+  // button when it is the sole passkey entry point.
+  const passkeyInButtonGroup = options.enableWebAuthn && !options.enableMagicLink
+
+  if (passkeyInButtonGroup || options.adminUI.oauthProviders.length > 0) {
     afterLogin.push({
       clientProps: {
+        apiBase: options.clientApiBase,
         context: options.adminUI.context,
         oauthProviders: options.adminUI.oauthProviders,
+        promptAfterLogin: options.webauthn.promptAfterLogin,
         redirectPath,
-        showPasskey: options.enableWebAuthn,
+        showPasskey: passkeyInButtonGroup,
       },
       path: '@trieb.work/payload-auth-pwless/client#AdminLoginButtons',
+    })
+  }
+
+  if (options.enableWebAuthn && options.webauthn.promptAfterLogin) {
+    // "Add a passkey for this device?" prompt after a successful login. The
+    // dismissal is remembered per device for `promptReminderDays`.
+    beforeDashboard.push({
+      clientProps: {
+        apiBase: options.clientApiBase,
+        reminderDays: options.webauthn.promptReminderDays,
+      },
+      path: '@trieb.work/payload-auth-pwless/client#AddPasskeyPrompt',
     })
   }
 
@@ -348,7 +398,9 @@ function injectAdminComponents(
     components: {
       ...(admin?.components || {}),
       afterLogin,
+      beforeDashboard,
       beforeLogin,
+      views: views as AdminViews,
     },
   }
 }

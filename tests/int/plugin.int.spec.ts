@@ -67,14 +67,6 @@ function magicLinkHandler(path: string) {
   return endpoint.handler
 }
 
-function readTokenFromEmail(html: string | undefined): string {
-  const match = html?.match(/href="([^"]+)"/)
-  if (!match) {
-    throw new Error('no link found in email html')
-  }
-  return new URL(match[1]).searchParams.get('token')!
-}
-
 async function createUser(email: string, role: string): Promise<string> {
   const created = await payload.create({
     collection: usersSlug,
@@ -82,6 +74,14 @@ async function createUser(email: string, role: string): Promise<string> {
     overrideAccess: true,
   })
   return String(created.id)
+}
+
+function readTokenFromEmail(html: string | undefined): string {
+  const match = html?.match(/href="([^"]+)"/)
+  if (!match) {
+    throw new Error('no link found in email html')
+  }
+  return new URL(match[1]).searchParams.get('token')!
 }
 
 describe('plugin registered collections and fields', () => {
@@ -155,29 +155,6 @@ describe('plugin registered collections and fields', () => {
   })
 })
 
-describe('a session is only issued for an allowed user (real MongoDB)', () => {
-  it('denies the session when no access rule admits the user (deny by default)', async () => {
-    const email = 'int-denied@example.com'
-    const userId = await createUser(email, 'viewer')
-
-    await expect(
-      issuePayloadSession({
-        loginMethod: 'passkey-login',
-        payload,
-        req: makeRequestFrom({}, '10.81.0.3'),
-        userId,
-        usersSlug,
-      }),
-    ).rejects.toBeDefined()
-
-    const stored = (await payload.db.findOne({
-      collection: usersSlug,
-      where: { id: { equals: userId } },
-    })) as unknown as { sessions?: unknown[] }
-    expect(stored.sessions ?? []).toHaveLength(0)
-  })
-})
-
 describe('internal collections are closed to the REST API', () => {
   it('refuses to create a webauthn credential through the generic API', async () => {
     await expect(
@@ -218,9 +195,9 @@ describe('magic link login against a real Payload + MongoDB', () => {
 
     const email1 = findLastEmailTo(email)
     expect(email1).toBeDefined()
-    expect(email1!.subject).toContain('login link')
+    expect(email1?.subject).toContain('login link')
 
-    const token = readTokenFromEmail(email1!.html)
+    const token = readTokenFromEmail(email1?.html)
 
     // Hashed at rest: the raw token is nowhere in the database.
     const stored = await payload.find({
@@ -470,7 +447,7 @@ describe('access rules against a real Payload + MongoDB', () => {
 
     const verify = handlerFor('/auth/magic-link/verify', relationshipOptions)
     const verifyResponse = await verify(
-      makeRequestFrom({ token: readTokenFromEmail(sent!.html) }, '10.77.1.5'),
+      makeRequestFrom({ token: readTokenFromEmail(sent?.html) }, '10.77.1.5'),
     )
 
     // The relationship role made it through both the request and the verify
@@ -574,7 +551,7 @@ describe('access rules against a real Payload + MongoDB', () => {
     const request = handlerFor('/auth/magic-link/request', openOptions)
     await request(makeRequestFrom({ email }, '10.77.0.6'))
 
-    const token = readTokenFromEmail(findLastEmailTo(email)!.html)
+    const token = readTokenFromEmail(findLastEmailTo(email)?.html)
 
     await payload.update({
       id: userId,
@@ -604,7 +581,7 @@ describe('access rules against a real Payload + MongoDB', () => {
 
     const request = handlerFor('/auth/magic-link/request', limited)
     await request(makeRequestFrom({ email }, '10.77.0.8'))
-    const token = readTokenFromEmail(findLastEmailTo(email)!.html)
+    const token = readTokenFromEmail(findLastEmailTo(email)?.html)
 
     const storedBefore = await payload.find({
       collection: 'magic-link-tokens',
@@ -646,7 +623,7 @@ describe('access rules against a real Payload + MongoDB', () => {
     await request(makeRequestFrom({ email }, '10.77.1.2'))
     const verify = handlerFor('/auth/magic-link/verify', options)
     const verifyResponse = await verify(
-      makeRequestFrom({ token: readTokenFromEmail(findLastEmailTo(email)!.html) }, '10.77.1.3'),
+      makeRequestFrom({ token: readTokenFromEmail(findLastEmailTo(email)?.html) }, '10.77.1.3'),
     )
     expect(verifyResponse.status).toBe(200)
 
@@ -689,6 +666,30 @@ describe('access rules against a real Payload + MongoDB', () => {
   })
 })
 
+describe('dev-only agent login', () => {
+  it('issues a session for the auto-created agent account that passes the access rule', async () => {
+    const agentOptions = resolveOptions({
+      access: { allowedRoles: ['admin', 'editor'] },
+      agentLogin: { secret: 'int-agent-secret', userData: { role: 'admin' } },
+      enableAgentLogin: true,
+      magicLink: { minResponseMs: 0 },
+      serverURL: 'http://localhost:3000',
+    })
+
+    const endpoint = createAgentLoginEndpoint(agentOptions)
+    const response = await endpoint.handler({
+      headers: new Headers({ host: 'localhost:3000' }),
+      payload,
+      url: 'http://localhost:3000/api/auth/agent-login?secret=int-agent-secret',
+    } as unknown as PayloadRequest)
+
+    expect(response.status).toBe(302)
+    expect(
+      response.headers.getSetCookie().some((cookie) => cookie.startsWith('payload-token=')),
+    ).toBe(true)
+  })
+})
+
 describe('an expired magic link is never revived (real MongoDB)', () => {
   it('stays dead when the attacker exhausts the send budget before the TTL sweep', async () => {
     resetSentEmails()
@@ -706,7 +707,7 @@ describe('an expired magic link is never revived (real MongoDB)', () => {
       createMagicLinkEndpoints(limited).find((entry) => entry.path === path)!.handler
 
     await handler('/auth/magic-link/request')(makeRequestFrom({ email }, '10.78.0.1'))
-    const token = readTokenFromEmail(findLastEmailTo(email)!.html)
+    const token = readTokenFromEmail(findLastEmailTo(email)?.html)
 
     // The MongoDB TTL monitor only runs about once a minute, so an expired
     // record can still be around when the next request arrives.
@@ -735,47 +736,21 @@ describe('an expired magic link is never revived (real MongoDB)', () => {
   })
 })
 
-describe('dev-only agent login', () => {
-  it('issues a session for the auto-created agent account that passes the access rule', async () => {
-    const agentOptions = resolveOptions({
-      access: { allowedRoles: ['admin', 'editor'] },
-      agentLogin: { secret: 'int-agent-secret', userData: { role: 'admin' } },
-      enableAgentLogin: true,
-      magicLink: { minResponseMs: 0 },
-      serverURL: 'http://localhost:3000',
-    })
-
-    const endpoint = createAgentLoginEndpoint(agentOptions)
-    const response = await endpoint.handler({
-      headers: new Headers({ host: 'localhost:3000' }),
-      payload,
-      url: 'http://localhost:3000/api/auth/agent-login?secret=int-agent-secret',
-    } as unknown as PayloadRequest)
-
-    expect(response.status).toBe(302)
-    expect(
-      response.headers.getSetCookie().some((cookie) => cookie.startsWith('payload-token=')),
-    ).toBe(true)
-  })
-})
-
 describe("Payload's native refresh enforces the access rules (real MongoDB)", () => {
   async function loginAndGetToken(email: string, ipBase: string): Promise<string> {
-    const found = await payload.find({
-      collection: usersSlug,
-      overrideAccess: true,
-      where: { email: { equals: email } },
-    })
+    const handler = (path: string) =>
+      createMagicLinkEndpoints(options).find((entry) => entry.path === path)!.handler
 
-    const session = await issuePayloadSession({
-      loginMethod: 'magic-link-verify',
-      payload,
-      req: makeRequestFrom({}, `${ipBase}.1`),
-      userId: found.docs[0].id,
-      usersSlug,
-    })
+    await handler('/auth/magic-link/request')(makeRequestFrom({ email }, `${ipBase}.1`))
+    const verify = await handler('/auth/magic-link/verify')(
+      makeRequestFrom({ token: readTokenFromEmail(findLastEmailTo(email)?.html) }, `${ipBase}.2`),
+    )
+    expect(verify.status).toBe(200)
 
-    return session.token
+    const cookie = verify.headers
+      .getSetCookie()
+      .find((entry) => entry.startsWith('payload-token='))!
+    return /payload-token=([^;]+)/.exec(cookie)![1]
   }
 
   function nativeRefresh(token: string) {

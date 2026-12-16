@@ -161,6 +161,7 @@ export function buildUserFields(options: ResolvedAuthPluginOptions): Field[] {
       admin: {
         components: {
           Field: {
+            clientProps: { apiBase: options.clientApiBase },
             path: '@trieb.work/payload-auth-pwless/client#PasskeyManagementField',
           },
         },

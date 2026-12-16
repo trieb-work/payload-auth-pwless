@@ -207,14 +207,132 @@ describe('authPlugin config transformation', () => {
     expect(plugin.magicLink.sent).toBe(pluginTranslations.de.payloadAuthPlugin.magicLink.sent)
   })
 
-  it('injects the login components', () => {
+  it('injects the login components and the passkey prompt', () => {
     const components = apply().admin?.components as {
       afterLogin: { path: string }[]
+      beforeDashboard: { path: string }[]
       beforeLogin: { path: string }[]
     }
 
     expect(components.beforeLogin[0].path).toContain('AdminMagicLinkLogin')
-    expect(components.afterLogin[0].path).toContain('AdminLoginButtons')
+    expect(components.beforeDashboard[0].path).toContain('AddPasskeyPrompt')
+  })
+
+  it('renders the passkey login button only once with the default options', () => {
+    const components = apply().admin?.components as {
+      afterLogin: { clientProps?: Record<string, unknown>; path: string }[]
+      beforeLogin: { clientProps?: Record<string, unknown>; path: string }[]
+    }
+
+    expect(components.beforeLogin[0].clientProps?.showPasskey).toBe(true)
+    // No OAuth providers, so the button group would only repeat the passkey button.
+    expect(components.afterLogin).toHaveLength(0)
+  })
+
+  it('keeps the passkey button in the button group when magic links are off', () => {
+    const components = apply({ enableMagicLink: false }).admin?.components as {
+      afterLogin: { clientProps?: Record<string, unknown>; path: string }[]
+      beforeLogin: { path: string }[]
+    }
+
+    expect(components.beforeLogin.map((entry) => entry.path).join()).not.toContain(
+      'AdminMagicLinkLogin',
+    )
+    expect(components.afterLogin).toHaveLength(1)
+    expect(components.afterLogin[0].clientProps?.showPasskey).toBe(true)
+  })
+
+  describe("Payload's configured API route", () => {
+    type Injected = { clientProps?: Record<string, unknown>; path: string }
+
+    function injected(config: Config) {
+      const components = config.admin?.components as {
+        afterLogin: Injected[]
+        beforeDashboard: Injected[]
+        beforeLogin: Injected[]
+      }
+      const passkeyField = usersCollection(config).fields.find(
+        (field) => 'name' in field && field.name === 'passkeyManagement',
+      ) as unknown as { admin: { components: { Field: Injected } } }
+
+      return { components, passkeyField: passkeyField.admin.components.Field }
+    }
+
+    it('defaults the admin components to /api', () => {
+      const { components, passkeyField } = injected(
+        apply({ adminUI: { oauthProviders: ['google'] } }),
+      )
+
+      expect(components.beforeLogin[0].clientProps?.apiBase).toBe('/api')
+      expect(components.afterLogin[0].clientProps?.apiBase).toBe('/api')
+      expect(components.beforeDashboard[0].clientProps?.apiBase).toBe('/api')
+      expect(passkeyField.clientProps?.apiBase).toBe('/api')
+    })
+
+    it('hands routes.api and serverURL to every injected component', () => {
+      const config = authPlugin({
+        adminUI: { oauthProviders: ['google'] },
+        serverURL: 'https://example.com',
+      })({
+        ...incomingConfig(),
+        routes: { admin: '/admin', api: '/cms-api' },
+        serverURL: 'https://cms.example.com',
+      } as unknown as Config) as Config
+      const { components, passkeyField } = injected(config)
+
+      for (const component of [
+        components.beforeLogin[0],
+        components.afterLogin[0],
+        components.beforeDashboard[0],
+        passkeyField,
+      ]) {
+        expect(component.clientProps?.apiBase).toBe('https://cms.example.com/cms-api')
+      }
+    })
+  })
+
+  describe('dead password UI while passwordLogin is off', () => {
+    type View = { Component: { clientProps?: { variant?: string }; path: string }; path: string }
+
+    function viewsOf(config: Config) {
+      return (config.admin?.components as { views?: Record<string, View> } | undefined)?.views
+    }
+
+    it('hides the password form and replaces the forgot and create-first-user views', () => {
+      const config = apply()
+      const components = config.admin?.components as { beforeLogin: { path: string }[] }
+
+      expect(components.beforeLogin.map((entry) => entry.path)).toContain(
+        '@trieb.work/payload-auth-pwless/client#PasswordLoginDisabled',
+      )
+      expect(viewsOf(config)?.forgot.Component.clientProps?.variant).toBe('forgot')
+      expect(viewsOf(config)?.createFirstUser.Component.clientProps?.variant).toBe(
+        'createFirstUser',
+      )
+      expect(viewsOf(config)?.createFirstUser.Component.path).toContain('PasswordLoginDisabledView')
+    })
+
+    it('leaves the password UI of Payload alone when passwordLogin is enabled', () => {
+      const config = apply({ passwordLogin: { enabled: true } })
+      const components = config.admin?.components as { beforeLogin: { path: string }[] }
+
+      expect(components.beforeLogin.map((entry) => entry.path).join()).not.toContain(
+        'PasswordLoginDisabled',
+      )
+      expect(viewsOf(config)?.forgot).toBeUndefined()
+      expect(viewsOf(config)?.createFirstUser).toBeUndefined()
+    })
+
+    it('does not override views the app configured itself', () => {
+      const own = { Component: '/own/Forgot', path: '/forgot' }
+      const config = authPlugin({ serverURL: 'https://example.com' })({
+        ...incomingConfig(),
+        admin: { components: { views: { forgot: own } } },
+      } as unknown as Config) as Config
+
+      expect(viewsOf(config)?.forgot).toEqual(own)
+      expect(viewsOf(config)?.createFirstUser).toBeDefined()
+    })
   })
 
   it('does not inject admin components when adminUI is disabled', () => {
@@ -223,6 +341,14 @@ describe('authPlugin config transformation', () => {
 
     expect(components?.beforeLogin ?? []).toHaveLength(0)
     expect(components?.afterLogin ?? []).toHaveLength(0)
+  })
+
+  it('omits the passkey prompt when it is switched off', () => {
+    const components = apply({ webauthn: { promptAfterLogin: false } }).admin?.components as {
+      beforeDashboard?: unknown[]
+    }
+
+    expect(components.beforeDashboard ?? []).toHaveLength(0)
   })
 
   it('creates MongoDB TTL indexes during onInit without breaking an existing onInit', async () => {

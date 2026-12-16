@@ -4,32 +4,42 @@
  * Admin panel UI field for managing WebAuthn passkeys on a user document.
  *
  * Injected into the users collection by the plugin (see `adminUI` options).
- * Users can list, register and delete their own passkeys; privileged users
- * (see the `webauthn.canManageUser` option) can view/delete passkeys of
- * other users, but registration is always restricted to the own profile.
+ * Users can list, register, rename and delete their own passkeys; privileged
+ * users (see the `webauthn.canManageUser` option) can view and remove passkeys
+ * of other users, but registration is always restricted to the own profile.
  *
- * Styled exclusively with Payload admin CSS variables and utility classes,
- * so it blends into any admin theme without a bundled stylesheet.
+ * Styled exclusively with Payload admin CSS variables and utility classes, and
+ * labelled through the admin panel's i18n store (`payloadAuthPlugin:…`).
  */
 
-import { Pill, toast, useAuth, useDocumentInfo } from '@payloadcms/ui'
-import { startRegistration } from '@simplewebauthn/browser'
-import { useCallback, useEffect, useState } from 'react'
+import { toast, useAuth, useDocumentInfo } from '@payloadcms/ui'
+import React, { useCallback, useEffect, useState } from 'react'
 
-interface Passkey {
-  createdAt: string
-  deviceName: string
-  id: string
-  lastUsedAt: null | string
-  transports: null | string[]
-}
+import {
+  DEFAULT_API_BASE,
+  deletePasskey,
+  guessDeviceName,
+  listPasskeys,
+  passkeyErrorKey,
+  type PasskeyMetadata,
+  registerPasskey,
+  renamePasskey,
+  supportsPasskeys,
+} from './shared/passkeyClient'
+import {
+  classifyPasskeyLoadError,
+  type PasskeyLoadFailure,
+  passkeyLoadMessage,
+} from './shared/passkeyLoadState'
+import { usePluginT } from './shared/usePluginT'
 
-function formatDate(dateString: null | string | undefined): string {
+function formatDate(dateString: null | string | undefined, fallback: string): string {
   if (!dateString) {
-    return '—'
+    return fallback
   }
+
   try {
-    return new Date(dateString).toLocaleDateString(undefined, {
+    return new Date(dateString).toLocaleString(undefined, {
       day: '2-digit',
       hour: '2-digit',
       minute: '2-digit',
@@ -37,319 +47,265 @@ function formatDate(dateString: null | string | undefined): string {
       year: 'numeric',
     })
   } catch {
-    return '—'
+    return fallback
   }
 }
 
-function transportLabel(t: string): string {
-  switch (t) {
-    case 'ble':
-      return 'Bluetooth'
-    case 'hybrid':
-      return 'Hybrid'
-    case 'internal':
-      return 'Internal'
-    case 'nfc':
-      return 'NFC'
-    case 'usb':
-      return 'USB'
-    default:
-      return t
-  }
+export interface PasskeyManagementFieldProps {
+  /**
+   * Base URL of Payload's REST API (`serverURL` + `routes.api`). Injected by the
+   * plugin from the app's config.
+   * @default '/api'
+   */
+  apiBase?: string
 }
 
-export function PasskeyManagementField() {
-  const { id: targetUserId } = useDocumentInfo()
+export function PasskeyManagementField(props: PasskeyManagementFieldProps) {
+  const { apiBase = DEFAULT_API_BASE } = props
+  const t = usePluginT()
   const { user: currentUser } = useAuth()
-  const [credentials, setCredentials] = useState<Passkey[]>([])
-  const [isLoading, setIsLoading] = useState(false)
-  const [isRegistering, setIsRegistering] = useState(false)
-  const [deviceName, setDeviceName] = useState('')
-  const [showAddForm, setShowAddForm] = useState(false)
+  const { id: documentId } = useDocumentInfo()
 
-  const isOwnProfile = Boolean(targetUserId) && String(targetUserId) === String(currentUser?.id)
+  const [passkeys, setPasskeys] = useState<PasskeyMetadata[]>([])
+  const [loading, setLoading] = useState(true)
+  const [loadFailure, setLoadFailure] = useState<null | PasskeyLoadFailure>(null)
+  const [busy, setBusy] = useState(false)
+  const [editingId, setEditingId] = useState<null | string>(null)
+  const [draftName, setDraftName] = useState('')
 
-  const fetchCredentials = useCallback(async () => {
+  // No document id means the create view: there is no user yet, so never fall
+  // back to the signed-in admin's own passkeys.
+  const targetUserId =
+    documentId !== undefined && documentId !== null ? String(documentId) : undefined
+
+  const isOwnProfile = targetUserId !== undefined && String(currentUser?.id) === targetUserId
+
+  const load = useCallback(async () => {
     if (!targetUserId) {
-      setCredentials([])
+      setLoading(false)
       return
     }
-    setIsLoading(true)
+
     try {
-      const url = new URL('/api/auth/webauthn/credentials', window.location.origin)
-      url.searchParams.set('userId', String(targetUserId))
-      const res = await fetch(url.toString())
-      if (!res.ok) {
-        const data = await res.json()
-        throw new Error(data.error || 'Failed to load passkeys')
-      }
-      const data = await res.json()
-      setCredentials(data.credentials || [])
+      setPasskeys(await listPasskeys({ apiBase, userId: targetUserId }))
+      setLoadFailure(null)
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : 'Failed to load passkeys')
+      setPasskeys([])
+      setLoadFailure(classifyPasskeyLoadError(err))
     } finally {
-      setIsLoading(false)
+      setLoading(false)
     }
-  }, [targetUserId])
+  }, [apiBase, targetUserId])
 
   useEffect(() => {
-    void fetchCredentials()
-  }, [fetchCredentials])
+    void load()
+  }, [load])
 
-  async function handleAddPasskey() {
-    if (!isOwnProfile) {
-      toast.error('Passkeys can only be added to your own profile')
-      return
-    }
+  async function handleAdd() {
+    setBusy(true)
 
-    if (!deviceName.trim()) {
-      toast.error('Please enter a device name')
-      return
-    }
-
-    setIsRegistering(true)
     try {
-      const optionsRes = await fetch('/api/auth/webauthn/register-options', {
-        headers: { 'Content-Type': 'application/json' },
-        method: 'POST',
-      })
-
-      if (!optionsRes.ok) {
-        throw new Error('Failed to get registration options')
-      }
-
-      const { challengeToken, options } = await optionsRes.json()
-      const credential = await startRegistration({ optionsJSON: options })
-
-      const verifyRes = await fetch('/api/auth/webauthn/register-verify', {
-        body: JSON.stringify({
-          challengeToken,
-          deviceName: deviceName.trim(),
-          response: credential,
-        }),
-        headers: { 'Content-Type': 'application/json' },
-        method: 'POST',
-      })
-
-      if (!verifyRes.ok) {
-        const data = await verifyRes.json()
-        throw new Error(data.error || 'Registration failed')
-      }
-
-      toast.success('Passkey added successfully')
-      setDeviceName('')
-      setShowAddForm(false)
-      await fetchCredentials()
+      await registerPasskey(guessDeviceName(), apiBase)
+      toast.success(t('payloadAuthPlugin:passkey.added'))
+      await load()
     } catch (err) {
-      if (err instanceof Error && err.name === 'NotAllowedError') {
-        toast.error('Passkey registration was cancelled')
-      } else {
-        toast.error(err instanceof Error ? err.message : 'Failed to add passkey')
-      }
+      toast.error(t(`payloadAuthPlugin:errors.${passkeyErrorKey(err)}`))
     } finally {
-      setIsRegistering(false)
+      setBusy(false)
     }
   }
 
-  async function handleDelete(id: string, name: string) {
-    if (!window.confirm(`Are you sure you want to delete the passkey "${name}"?`)) {
+  async function handleRename(id: number | string) {
+    setBusy(true)
+
+    try {
+      await renamePasskey(id, draftName, apiBase)
+      toast.success(t('payloadAuthPlugin:passkey.renamed'))
+      setEditingId(null)
+      await load()
+    } catch {
+      toast.error(t('payloadAuthPlugin:errors.generic'))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function handleDelete(passkey: PasskeyMetadata) {
+    const name = passkey.deviceName || t('payloadAuthPlugin:passkey.passkeyDefaultName')
+
+    if (!window.confirm(t('payloadAuthPlugin:passkey.deleteConfirm', { name }))) {
       return
     }
 
-    setIsLoading(true)
+    setBusy(true)
+
     try {
-      const res = await fetch(`/api/auth/webauthn/credentials/${id}`, {
-        method: 'DELETE',
-      })
-
-      if (!res.ok) {
-        const data = await res.json()
-        throw new Error(data.error || 'Failed to delete passkey')
-      }
-
-      toast.success('Passkey deleted')
-      await fetchCredentials()
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : 'Failed to delete passkey')
+      await deletePasskey(passkey.id, apiBase)
+      toast.success(t('payloadAuthPlugin:passkey.deleted'))
+      await load()
+    } catch {
+      toast.error(t('payloadAuthPlugin:errors.generic'))
     } finally {
-      setIsLoading(false)
+      setBusy(false)
     }
   }
+
+  if (!targetUserId) {
+    return (
+      <p
+        data-testid="passkey-management-create-hint"
+        style={{ color: 'var(--theme-elevation-500, #6B7280)', fontSize: '0.875rem' }}
+      >
+        {t('payloadAuthPlugin:passkey.saveOnProfileHint')}
+      </p>
+    )
+  }
+
+  if (loading) {
+    return (
+      <p style={{ color: 'var(--theme-elevation-500, #6B7280)' }}>
+        {t('payloadAuthPlugin:common.loading')}
+      </p>
+    )
+  }
+
+  const loadMessage = passkeyLoadMessage(loadFailure)
+  const canAddPasskey = isOwnProfile && supportsPasskeys()
 
   return (
-    <div className="payload-auth-passkey-management">
-      <div
-        style={{
-          alignItems: 'center',
-          display: 'flex',
-          justifyContent: 'space-between',
-          marginBottom: '1rem',
-        }}
-      >
-        <h3
-          style={{
-            color: 'var(--theme-text)',
-            fontSize: '1rem',
-            fontWeight: 600,
-            margin: 0,
-          }}
-        >
-          Passkeys
-        </h3>
-        {!showAddForm && isOwnProfile && (
-          <button
-            className="btn btn--style-primary btn--size-small"
-            disabled={isLoading || isRegistering}
-            onClick={() => setShowAddForm(true)}
-            type="button"
-          >
-            Add Passkey
-          </button>
-        )}
-      </div>
+    <div data-testid="passkey-management">
+      <p style={{ fontWeight: 600, margin: '0 0 0.75rem' }}>
+        {t('payloadAuthPlugin:passkey.managementHeading')}
+      </p>
 
-      {showAddForm && isOwnProfile && (
-        <div
+      {loadMessage && (
+        <p
+          data-testid={
+            loadMessage.tone === 'error' ? 'passkey-management-error' : 'passkey-management-hint'
+          }
+          role={loadMessage.tone === 'error' ? 'alert' : undefined}
           style={{
-            background: 'var(--theme-elevation-50)',
-            border: '1px solid var(--theme-elevation-150)',
-            borderRadius: '4px',
-            marginBottom: '1rem',
-            padding: '1rem',
+            color:
+              loadMessage.tone === 'error' ?
+                'var(--theme-error-500, #e74c3c)'
+              : 'var(--theme-elevation-500, #6B7280)',
+            fontSize: '0.875rem',
           }}
         >
-          <div style={{ marginBottom: '0.75rem' }}>
-            <label
-              htmlFor="passkey-device-name"
-              style={{
-                color: 'var(--theme-text)',
-                display: 'block',
-                fontSize: '0.875rem',
-                fontWeight: 500,
-                marginBottom: '0.25rem',
-              }}
-            >
-              Device Name
-            </label>
-            <input
-              disabled={isRegistering}
-              id="passkey-device-name"
-              onChange={(e) => setDeviceName(e.target.value)}
-              placeholder="e.g. MacBook Pro, iPhone 15"
-              style={{
-                background: 'var(--theme-input-bg)',
-                border: '1px solid var(--theme-elevation-150)',
-                borderRadius: '4px',
-                color: 'var(--theme-text)',
-                fontSize: '0.875rem',
-                padding: '0.5rem 0.75rem',
-                width: '100%',
-              }}
-              type="text"
-              value={deviceName}
-            />
-          </div>
-          <div style={{ display: 'flex', gap: '0.5rem' }}>
-            <button
-              className="btn btn--style-primary btn--size-small"
-              disabled={isRegistering}
-              onClick={handleAddPasskey}
-              type="button"
-            >
-              {isRegistering ? 'Registering…' : 'Register Passkey'}
-            </button>
-            <button
-              className="btn btn--style-secondary btn--size-small"
-              disabled={isRegistering}
-              onClick={() => {
-                setShowAddForm(false)
-                setDeviceName('')
-              }}
-              type="button"
-            >
-              Cancel
-            </button>
-          </div>
-        </div>
+          {t(`payloadAuthPlugin:${loadMessage.key}`)}
+        </p>
       )}
 
-      {isLoading && credentials.length === 0 ?
-        <p style={{ color: 'var(--theme-elevation-600)', fontSize: '0.875rem' }}>
-          Loading passkeys…
+      {!loadFailure && passkeys.length === 0 && (
+        <p style={{ color: 'var(--theme-elevation-500, #6B7280)', fontSize: '0.875rem' }}>
+          {t('payloadAuthPlugin:passkey.empty')}
         </p>
-      : credentials.length === 0 ?
-        <p style={{ color: 'var(--theme-elevation-600)', fontSize: '0.875rem' }}>
-          No passkeys registered yet. Add one to sign in without a password.
-        </p>
-      : <div
-          style={{
-            border: '1px solid var(--theme-elevation-100)',
-            borderRadius: '4px',
-            overflow: 'hidden',
-          }}
-        >
-          {credentials.map((cred, index) => (
-            <div
-              key={cred.id}
-              style={{
-                alignItems: 'center',
-                background:
-                  index % 2 === 0 ? 'var(--theme-elevation-0)' : 'var(--theme-elevation-50)',
-                borderBottom:
-                  index < credentials.length - 1 ? '1px solid var(--theme-elevation-100)' : 'none',
-                display: 'flex',
-                justifyContent: 'space-between',
-                padding: '0.75rem 1rem',
-              }}
-            >
-              <div style={{ flex: 1, minWidth: 0 }}>
-                <div
+      )}
+
+      <ul style={{ listStyle: 'none', margin: 0, padding: 0 }}>
+        {passkeys.map((passkey) => (
+          <li
+            key={String(passkey.id)}
+            style={{
+              alignItems: 'center',
+              borderBottom: '1px solid var(--theme-elevation-100, #eee)',
+              display: 'flex',
+              flexWrap: 'wrap',
+              gap: '0.5rem',
+              justifyContent: 'space-between',
+              padding: '0.6rem 0',
+            }}
+          >
+            <div style={{ flex: '1 1 14rem' }}>
+              {editingId === String(passkey.id) ?
+                <input
+                  aria-label={t('payloadAuthPlugin:passkey.deviceNameLabel')}
+                  className="field-type text"
+                  onChange={(event) => setDraftName(event.target.value)}
+                  placeholder={t('payloadAuthPlugin:passkey.deviceNamePlaceholder')}
                   style={{
-                    color: 'var(--theme-text)',
-                    fontSize: '0.875rem',
-                    fontWeight: 500,
-                    marginBottom: '0.25rem',
+                    border: '1px solid var(--theme-elevation-150, #e2e2e2)',
+                    borderRadius: '3px',
+                    padding: '0.35rem 0.5rem',
+                    width: '100%',
                   }}
-                >
-                  {cred.deviceName || 'Unnamed Device'}
-                </div>
-                <div
-                  style={{
-                    alignItems: 'center',
-                    display: 'flex',
-                    flexWrap: 'wrap',
-                    gap: '0.5rem',
-                  }}
-                >
-                  {cred.transports?.map((t) => (
-                    <Pill key={t} pillStyle="light">
-                      {transportLabel(t)}
-                    </Pill>
-                  ))}
-                  <span
-                    style={{
-                      color: 'var(--theme-elevation-600)',
-                      fontSize: '0.75rem',
-                    }}
-                  >
-                    Added {formatDate(cred.createdAt)}
-                    {cred.lastUsedAt ? ` · Last used ${formatDate(cred.lastUsedAt)}` : ''}
-                  </span>
-                </div>
+                  type="text"
+                  value={draftName}
+                />
+              : <span style={{ fontWeight: 500 }}>
+                  {passkey.deviceName || t('payloadAuthPlugin:passkey.passkeyDefaultName')}
+                </span>
+              }
+              <div style={{ color: 'var(--theme-elevation-500, #6B7280)', fontSize: '0.75rem' }}>
+                {t('payloadAuthPlugin:passkey.createdAt')}: {formatDate(passkey.createdAt, '—')} ·{' '}
+                {t('payloadAuthPlugin:passkey.lastUsedAt')}:{' '}
+                {formatDate(passkey.lastUsedAt, t('payloadAuthPlugin:passkey.neverUsed'))}
               </div>
-              <button
-                className="btn btn--style-danger btn--size-small"
-                disabled={isLoading}
-                onClick={() => handleDelete(cred.id, cred.deviceName || 'Unnamed Device')}
-                style={{ marginLeft: '0.75rem', whiteSpace: 'nowrap' }}
-                type="button"
-              >
-                Delete
-              </button>
             </div>
-          ))}
-        </div>
-      }
+
+            <div style={{ display: 'flex', gap: '0.4rem' }}>
+              {editingId === String(passkey.id) ?
+                <>
+                  <button
+                    className="btn btn--style-primary btn--size-small"
+                    disabled={busy}
+                    onClick={() => handleRename(passkey.id)}
+                    style={{ cursor: 'pointer' }}
+                    type="button"
+                  >
+                    {t('payloadAuthPlugin:common.save')}
+                  </button>
+                  <button
+                    className="btn btn--style-secondary btn--size-small"
+                    disabled={busy}
+                    onClick={() => setEditingId(null)}
+                    style={{ cursor: 'pointer' }}
+                    type="button"
+                  >
+                    {t('payloadAuthPlugin:common.cancel')}
+                  </button>
+                </>
+              : <>
+                  <button
+                    className="btn btn--style-secondary btn--size-small"
+                    disabled={busy}
+                    onClick={() => {
+                      setEditingId(String(passkey.id))
+                      setDraftName(passkey.deviceName || '')
+                    }}
+                    style={{ cursor: 'pointer' }}
+                    type="button"
+                  >
+                    {t('payloadAuthPlugin:passkey.rename')}
+                  </button>
+                  <button
+                    className="btn btn--style-secondary btn--size-small"
+                    disabled={busy}
+                    onClick={() => handleDelete(passkey)}
+                    style={{ cursor: 'pointer' }}
+                    type="button"
+                  >
+                    {t('payloadAuthPlugin:passkey.delete')}
+                  </button>
+                </>
+              }
+            </div>
+          </li>
+        ))}
+      </ul>
+
+      {canAddPasskey && (
+        <button
+          className="btn btn--style-primary btn--size-medium"
+          data-testid="passkey-add"
+          disabled={busy}
+          onClick={handleAdd}
+          style={{ cursor: 'pointer', marginTop: '1rem' }}
+          type="button"
+        >
+          {t('payloadAuthPlugin:passkey.addPromptAccept')}
+        </button>
+      )}
     </div>
   )
 }
