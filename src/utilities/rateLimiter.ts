@@ -56,23 +56,42 @@ interface MongooseConnectionLike {
 
 /**
  * Per-instance fallback used only when the counter store is unavailable.
- * Bounded so a long outage cannot grow the process unboundedly.
+ *
+ * Hard-bounded at `FALLBACK_WINDOW_LIMIT` entries so a long outage (or someone
+ * spraying distinct subjects while it lasts) cannot grow the process
+ * unboundedly: expired windows go first, then the oldest entries. Evicting a
+ * live entry resets that subject's in-memory budget, which is the deliberate
+ * trade-off against unbounded memory.
  */
 const FALLBACK_WINDOW_LIMIT = 5000
 const fallbackCounters = new Map<string, { count: number; resetAt: number }>()
 
 function consumeFallback(key: string, windowMs: number, nowMs: number): number {
-  if (fallbackCounters.size > FALLBACK_WINDOW_LIMIT) {
-    for (const [entryKey, entry] of fallbackCounters) {
-      if (nowMs > entry.resetAt) {
-        fallbackCounters.delete(entryKey)
-      }
-    }
-  }
-
   const existing = fallbackCounters.get(key)
 
   if (!existing || nowMs > existing.resetAt) {
+    fallbackCounters.delete(key)
+
+    if (fallbackCounters.size >= FALLBACK_WINDOW_LIMIT) {
+      for (const [entryKey, entry] of fallbackCounters) {
+        if (nowMs > entry.resetAt) {
+          fallbackCounters.delete(entryKey)
+        }
+      }
+    }
+
+    // Still full of live windows: drop the oldest entries (Map iteration order
+    // is insertion order) until there is room for this one.
+    while (fallbackCounters.size >= FALLBACK_WINDOW_LIMIT) {
+      const oldest = fallbackCounters.keys().next()
+
+      if (oldest.done) {
+        break
+      }
+
+      fallbackCounters.delete(oldest.value)
+    }
+
     fallbackCounters.set(key, { count: 1, resetAt: nowMs + windowMs })
     return 1
   }
@@ -211,6 +230,10 @@ async function consumeWithLocalApi(args: {
     collection,
     depth: 0,
     limit: 1,
+    // The counter collection denies all request-level access (internal); this
+    // is the plugin itself writing it. Explicit rather than relying on the
+    // Local API default.
+    overrideAccess: true,
     where: { key: { equals: key } },
   })
 
@@ -221,6 +244,7 @@ async function consumeWithLocalApi(args: {
       await loose.create({
         collection,
         data: { count: 1, expiresAt: expiresAt.toISOString(), key },
+        overrideAccess: true,
       })
       return 1
     } catch {
@@ -236,6 +260,7 @@ async function consumeWithLocalApi(args: {
       id: doc.id,
       collection,
       data: { count: nextCount },
+      overrideAccess: true,
     })
   }
 
