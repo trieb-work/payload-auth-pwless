@@ -388,6 +388,51 @@ describe('OAuth account creation hardening', () => {
     )
   })
 
+  it('runs oauth.allowUser BEFORE creating the account and creates nothing when it denies', async () => {
+    const allowUser = vi.fn().mockResolvedValue(false)
+
+    const { response, store } = await runCallback({
+      options: optionsWithOAuth({
+        access: { allowAllExistingUsers: true },
+        oauth: {
+          allowUser,
+          autoCreateUsers: true,
+          providers: { google: { clientId: 'client-id', clientSecret: 'client-secret' } },
+        },
+      }),
+      profile: { name: 'Person', email: 'user@example.com', email_verified: true, sub: 'sub-5' },
+      store: {} as never,
+    })
+
+    expect(response.headers.get('Location')).toContain('error=not_allowed')
+    expect(store.users).toHaveLength(0)
+    expect(allowUser).toHaveBeenCalledTimes(1)
+    expect(allowUser).toHaveBeenCalledWith(
+      expect.objectContaining({ email: 'user@example.com', user: { email: 'user@example.com' } }),
+    )
+  })
+
+  it('creates the account when oauth.allowUser accepts the prospective user', async () => {
+    const allowUser = vi.fn().mockResolvedValue(true)
+
+    const { response, store } = await runCallback({
+      options: optionsWithOAuth({
+        access: { allowAllExistingUsers: true },
+        oauth: {
+          allowUser,
+          autoCreateUsers: true,
+          providers: { google: { clientId: 'client-id', clientSecret: 'client-secret' } },
+        },
+      }),
+      profile: { name: 'Person', email: 'ok@example.com', email_verified: true, sub: 'sub-6' },
+      store: {} as never,
+    })
+
+    expect(response.headers.get('Location')).not.toContain('error=')
+    expect(store.users).toHaveLength(1)
+    expect(allowUser).toHaveBeenCalledTimes(2)
+  })
+
   it('still signs in an already linked identity whose provider email is unverified', async () => {
     const { response, store } = await runCallback({
       options: optionsWithOAuth({

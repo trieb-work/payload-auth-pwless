@@ -94,6 +94,25 @@ describe('resolveWebAuthnRP — rpID configured', () => {
   })
 })
 
+describe('resolveWebAuthnRP — warning cache', () => {
+  it('logs a bounded number of lines for many distinct forged origins', () => {
+    const multiHost = makeOptions({
+      allowedOrigins: ['https://example.com', 'https://www.example.com'],
+      rpID: 'example.com',
+      serverURL: 'https://www.example.com',
+    })
+
+    for (let index = 0; index < 500; index++) {
+      const host = `attacker-${index}.example.net`
+
+      resolveWebAuthnRP(makeReq({ host }, `https://${host}/`), multiHost)
+    }
+
+    expect(logger.warn).toHaveBeenCalledTimes(1)
+    expect(logger.warn.mock.calls[0][0]).not.toContain('attacker-')
+  })
+})
+
 describe('resolveWebAuthnRP — no rpID configured', () => {
   it('falls back to the allowlisted request host (dev convenience)', () => {
     const req = makeReq({ host: 'app.localhost:3006' })

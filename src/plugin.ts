@@ -362,7 +362,12 @@ function injectAdminComponents(
     }
   }
 
-  if (options.enableWebAuthn || options.adminUI.oauthProviders.length > 0) {
+  // `AdminMagicLinkLogin` already renders the passkey button (and the autofill)
+  // whenever magic links are on, so the button group only adds its own passkey
+  // button when it is the sole passkey entry point.
+  const passkeyInButtonGroup = options.enableWebAuthn && !options.enableMagicLink
+
+  if (passkeyInButtonGroup || options.adminUI.oauthProviders.length > 0) {
     afterLogin.push({
       clientProps: {
         apiBase: options.clientApiBase,
@@ -370,7 +375,7 @@ function injectAdminComponents(
         oauthProviders: options.adminUI.oauthProviders,
         promptAfterLogin: options.webauthn.promptAfterLogin,
         redirectPath,
-        showPasskey: options.enableWebAuthn,
+        showPasskey: passkeyInButtonGroup,
       },
       path: '@trieb.work/payload-auth-pwless/client#AdminLoginButtons',
     })
