@@ -38,6 +38,11 @@ export async function findUserByEmail(args: {
     collection: usersSlug,
     depth: 1,
     limit: 1,
+    // The plugin evaluates its own access rules on the result; the app's `users`
+    // read access must not hide existing accounts from this anonymous lookup.
+    // Payload's Local API already defaults to `true`; it is explicit so the
+    // lookup cannot start depending on a changed default or a passed `user`.
+    overrideAccess: true,
     where: { email: { equals: email.toLowerCase().trim() } },
   })
 
@@ -171,6 +176,10 @@ export async function resolveMagicLinkUser(args: {
   const created = await asLoosePayload(payload).create({
     collection: options.usersSlug,
     data,
+    // The plugin has already decided (`autoCreateUsers` plus the access rules
+    // for the prospective account); the app's `users` create access was written
+    // for its own UI. Explicit, see `findUserByEmail`.
+    overrideAccess: true,
   })
 
   return { reason: 'created', user: created }

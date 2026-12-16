@@ -46,6 +46,15 @@ export class ApiError extends Error {
   }
 }
 
+/**
+ * Whether an error means "the request never reached the server" (offline, DNS,
+ * CORS, aborted). `postJson` reports that as `ApiError` with status `0`; a raw
+ * `fetch` call rejects with a `TypeError` instead.
+ */
+export function isNetworkError(error: unknown): boolean {
+  return error instanceof TypeError || (error instanceof ApiError && error.status === 0)
+}
+
 async function postJson<T>(url: string, body?: unknown): Promise<T> {
   let response: Response
 

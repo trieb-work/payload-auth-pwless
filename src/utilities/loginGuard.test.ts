@@ -2,7 +2,9 @@ import type { PayloadRequest } from 'payload'
 
 import { describe, expect, it } from 'vitest'
 
-import { resolveRequestLanguage } from './loginGuard.js'
+import { createMockPayload, makeRequest } from '../../tests/helpers/mockPayload.js'
+import { resolveOptions } from '../types.js'
+import { findUserByEmail, resolveMagicLinkUser, resolveRequestLanguage } from './loginGuard.js'
 
 function makeReq(args: { acceptLanguage?: string; language?: string }): PayloadRequest {
   return {
@@ -42,5 +44,45 @@ describe('resolveRequestLanguage', () => {
     // The tag is not clamped to de/en: `email.messages` decides which languages
     // have copy, and everything else falls back to the English texts.
     expect(resolveRequestLanguage(makeReq({ acceptLanguage: 'fa-IR' }))).toBe('fa-ir')
+  })
+})
+
+describe('Local API access (users collection with restrictive access rules)', () => {
+  function setup() {
+    const { payload, store } = createMockPayload({ lockedCollections: ['users'] })
+    return { payload, req: makeRequest({ payload }), store }
+  }
+
+  it('finds an existing user even though the app denies reading users', async () => {
+    const { payload, store } = setup()
+    store.users.push({ id: 'u1', email: 'member@example.com' })
+
+    const user = await findUserByEmail({
+      email: ' Member@Example.com ',
+      payload: payload as never,
+      usersSlug: 'users',
+    })
+
+    expect(user?.id).toBe('u1')
+  })
+
+  it('self-registers through the Local API with overrideAccess', async () => {
+    const { payload, req, store } = setup()
+    const options = resolveOptions({
+      access: { allowedDomains: ['example.com'] },
+      magicLink: { autoCreateUsers: true },
+      serverURL: 'https://example.com',
+    })
+
+    const result = await resolveMagicLinkUser({
+      email: 'new@example.com',
+      options,
+      payload: payload as never,
+      req,
+    })
+
+    expect(result.reason).toBe('created')
+    expect(store.users).toHaveLength(1)
+    expect(store.users[0].email).toBe('new@example.com')
   })
 })
