@@ -17,8 +17,15 @@ export interface ResolvedWebAuthnRP {
   usedFallbackRpID: boolean
 }
 
-/** Origins we already warned about, so a log line is not emitted per request. */
-const warnedOrigins = new Set<string>()
+/**
+ * Warning reasons already logged, so a log line is not emitted per request.
+ * Keyed on a fixed reason, never on request data: the request origin comes from
+ * client-controlled headers and would let anonymous callers grow this set and
+ * flood the logs.
+ */
+type WarnReason = 'rpid-fallback-production' | 'rpid-origin-mismatch'
+
+const warnedReasons = new Set<WarnReason>()
 
 /**
  * True when `host` may be served by a credential scoped to `rpID`: WebAuthn
@@ -101,9 +108,10 @@ export function resolveWebAuthnRP(
     if (origin !== requestOrigin || !requestOriginAllowed) {
       warn(
         req,
+        'rpid-origin-mismatch',
         `WebAuthn: the rpID "${options.rpID}" does not cover the request origin ` +
-          `"${requestOrigin}"; using "${origin}" instead. Add that origin to ` +
-          '`allowedOrigins` or fix `rpID`.',
+          `(a request origin that is not allowlisted or not under the rpID was received); ` +
+          `using "${origin}" instead. Add the expected origin to \`allowedOrigins\` or fix \`rpID\`.`,
       )
     }
 
@@ -116,8 +124,9 @@ export function resolveWebAuthnRP(
     if (process.env.NODE_ENV === 'production') {
       warn(
         req,
+        'rpid-fallback-production',
         'WebAuthn: "rpID" is not configured, falling back to the request hostname ' +
-          `"${requestHost}" in production. Set "rpID" (and "allowedOrigins") to the ` +
+          'in production. Set "rpID" (and "allowedOrigins") to the ' +
           'domain your passkeys are registered for, otherwise passkeys break as soon ' +
           'as the site is reached through another host (e.g. apex vs. www).',
       )
@@ -129,15 +138,15 @@ export function resolveWebAuthnRP(
   return { origin: options.serverURL, rpID: options.rpID, usedFallbackRpID: true }
 }
 
-function warn(req: PayloadRequest, message: string): void {
+function warn(req: PayloadRequest, reason: WarnReason, message: string): void {
   const logger = (req as { payload?: { logger?: { warn?: (message: string) => void } } }).payload
     ?.logger
 
-  if (warnedOrigins.has(message)) {
+  if (warnedReasons.has(reason)) {
     return
   }
 
-  warnedOrigins.add(message)
+  warnedReasons.add(reason)
 
   if (typeof logger?.warn === 'function') {
     logger.warn(message)
@@ -192,5 +201,5 @@ export function findRpIDOriginMismatches(
  * Resets the warn-once cache. Test helper only.
  */
 export function resetWebAuthnWarnings(): void {
-  warnedOrigins.clear()
+  warnedReasons.clear()
 }

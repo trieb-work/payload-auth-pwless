@@ -63,16 +63,17 @@ export function PasskeyManagementField(props: PasskeyManagementFieldProps) {
 
   const [passkeys, setPasskeys] = useState<PasskeyMetadata[]>([])
   const [loading, setLoading] = useState(true)
+  const [loadFailed, setLoadFailed] = useState(false)
   const [busy, setBusy] = useState(false)
   const [editingId, setEditingId] = useState<null | string>(null)
   const [draftName, setDraftName] = useState('')
 
+  // No document id means the create view: there is no user yet, so never fall
+  // back to the signed-in admin's own passkeys.
   const targetUserId =
-    documentId !== undefined && documentId !== null ? String(documentId)
-    : currentUser?.id ? String(currentUser.id)
-    : undefined
+    documentId !== undefined && documentId !== null ? String(documentId) : undefined
 
-  const isOwnProfile = !targetUserId || String(currentUser?.id) === targetUserId
+  const isOwnProfile = targetUserId !== undefined && String(currentUser?.id) === targetUserId
 
   const load = useCallback(async () => {
     if (!targetUserId) {
@@ -82,8 +83,10 @@ export function PasskeyManagementField(props: PasskeyManagementFieldProps) {
 
     try {
       setPasskeys(await listPasskeys({ apiBase, userId: targetUserId }))
+      setLoadFailed(false)
     } catch {
       setPasskeys([])
+      setLoadFailed(true)
     } finally {
       setLoading(false)
     }
@@ -142,6 +145,17 @@ export function PasskeyManagementField(props: PasskeyManagementFieldProps) {
     }
   }
 
+  if (!targetUserId) {
+    return (
+      <p
+        data-testid="passkey-management-create-hint"
+        style={{ color: 'var(--theme-elevation-500, #6B7280)', fontSize: '0.875rem' }}
+      >
+        {t('payloadAuthPlugin:passkey.saveOnProfileHint')}
+      </p>
+    )
+  }
+
   if (loading) {
     return (
       <p style={{ color: 'var(--theme-elevation-500, #6B7280)' }}>
@@ -158,7 +172,17 @@ export function PasskeyManagementField(props: PasskeyManagementFieldProps) {
         {t('payloadAuthPlugin:passkey.managementHeading')}
       </p>
 
-      {passkeys.length === 0 && (
+      {loadFailed && (
+        <p
+          data-testid="passkey-management-error"
+          role="alert"
+          style={{ color: 'var(--theme-error-500, #e74c3c)', fontSize: '0.875rem' }}
+        >
+          {t('payloadAuthPlugin:passkey.loadFailed')}
+        </p>
+      )}
+
+      {!loadFailed && passkeys.length === 0 && (
         <p style={{ color: 'var(--theme-elevation-500, #6B7280)', fontSize: '0.875rem' }}>
           {t('payloadAuthPlugin:passkey.empty')}
         </p>
