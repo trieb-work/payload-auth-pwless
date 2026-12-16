@@ -1,4 +1,4 @@
-import type { Payload, Where } from 'payload'
+import type { Payload, PayloadRequest, Where } from 'payload'
 
 /**
  * This plugin's users/sessions/webauthn-credentials collection slugs are
@@ -20,24 +20,42 @@ export interface LooseDoc {
 }
 
 export interface LoosePayload {
-  count: (args: { collection: string; where?: Where }) => Promise<{ totalDocs: number }>
+  count: (args: {
+    collection: string
+    overrideAccess?: boolean
+    req?: PayloadRequest
+    where?: Where
+  }) => Promise<{ totalDocs: number }>
   create: (args: {
     collection: string
     context?: Record<string, unknown>
     data: Record<string, unknown>
+    overrideAccess?: boolean
+    req?: PayloadRequest
   }) => Promise<LooseDoc>
   delete: (args: {
     collection: string
     id?: number | string
+    overrideAccess?: boolean
+    req?: PayloadRequest
     where?: Where
   }) => Promise<{ docs?: LooseDoc[] } & Partial<LooseDoc>>
   find: (args: {
     collection: string
     depth?: number
     limit?: number
+    overrideAccess?: boolean
+    req?: PayloadRequest
+    sort?: string
     where?: Where
   }) => Promise<{ docs: LooseDoc[] }>
-  findByID: (args: { collection: string; depth?: number; id: number | string }) => Promise<LooseDoc>
+  findByID: (args: {
+    collection: string
+    depth?: number
+    id: number | string
+    overrideAccess?: boolean
+    req?: PayloadRequest
+  }) => Promise<LooseDoc>
   logger: Payload['logger']
   sendEmail: Payload['sendEmail']
   update: (args: {
@@ -45,6 +63,8 @@ export interface LoosePayload {
     context?: Record<string, unknown>
     data: Record<string, unknown>
     id?: number | string
+    overrideAccess?: boolean
+    req?: PayloadRequest
     where?: Where
   }) => Promise<LooseDoc>
 }
