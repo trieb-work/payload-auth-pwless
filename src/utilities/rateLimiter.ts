@@ -230,8 +230,9 @@ async function consumeWithLocalApi(args: {
     collection,
     depth: 0,
     limit: 1,
-    // The counter collection denies all access (internal); this is the plugin
-    // itself writing it, not an app user.
+    // The counter collection denies all request-level access (internal); this
+    // is the plugin itself writing it. Explicit rather than relying on the
+    // Local API default.
     overrideAccess: true,
     where: { key: { equals: key } },
   })
