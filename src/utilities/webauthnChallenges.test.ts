@@ -5,7 +5,7 @@ import { createChallenge } from './webauthnChallenges'
 
 describe('createChallenge', () => {
   it('writes to the challenge collection, which denies request-level access', async () => {
-    const { payload, store } = createMockPayload()
+    const { payload, store } = createMockPayload({ lockedCollections: ['webauthn-challenges'] })
 
     const record = await createChallenge({
       type: 'authentication',

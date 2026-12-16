@@ -12,7 +12,7 @@ import {
 const COLLECTION = 'auth-rate-limits'
 
 function makePayload(dbName: 'mock' | 'mongoose' = 'mongoose'): MockPayload {
-  return createMockPayload({ dbName }).payload
+  return createMockPayload({ dbName, lockedCollections: [COLLECTION] }).payload
 }
 
 describe('keyed hashing', () => {
@@ -277,7 +277,10 @@ describe('consumeRateLimit (bounded in-memory fallback)', () => {
 
 describe('consumeRateLimit (collection that denies request-level access)', () => {
   it('persists counters through the Local API with overrideAccess', async () => {
-    const { payload, store } = createMockPayload({ dbName: 'mock' })
+    const { payload, store } = createMockPayload({
+      dbName: 'mock',
+      lockedCollections: [COLLECTION],
+    })
 
     for (let i = 0; i < 4; i += 1) {
       await consumeRateLimit({

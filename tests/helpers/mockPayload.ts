@@ -83,7 +83,8 @@ export interface CreateMockPayloadArgs {
    * Additional collections whose Local API calls are rejected with `Forbidden`
    * unless they pass `overrideAccess: true` explicitly. Payload's Local API
    * defaults to `true`, so this is deliberately stricter than the real default:
-   * it pins that the plugin does not depend on the default. Use `['users']` to model
+   * it pins that the plugin does not depend on the default. Nothing is locked
+   * unless a test asks for it. Use `['users']` to model
    * an app whose `users` access rules are restrictive.
    */
   lockedCollections?: string[]
@@ -187,15 +188,7 @@ export function createMockPayload(args: CreateMockPayloadArgs = {}): {
 } {
   const { dbName = 'mongoose', lockedCollections = [], usersAuth, usersSlug = 'users' } = args
 
-  // The plugin's internal collections deny every request-level access
-  // (`() => false`); the plugin passes `overrideAccess: true` explicitly and the
-  // mock enforces that (stricter than Payload's own default).
-  const locked = new Set([
-    'auth-rate-limits',
-    'magic-link-tokens',
-    'webauthn-challenges',
-    ...lockedCollections,
-  ])
+  const locked = new Set(lockedCollections)
   const assertAccess = (name: string, callArgs: Record<string, unknown>): void => {
     if (locked.has(name) && callArgs.overrideAccess !== true) {
       throw new Error(`Forbidden: access to "${name}" denied (overrideAccess missing)`)
