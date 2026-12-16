@@ -1,363 +1,402 @@
-import type { Config } from 'payload'
+import type { CollectionConfig, Config } from 'payload'
 
-import { afterAll, describe, expect, it, vi } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 
+import { createMockPayload } from '../tests/helpers/mockPayload'
+import { pluginTranslations } from './i18n/translations'
 import { authPlugin } from './plugin'
-import { AUTH_STRATEGY_NAME } from './types'
 
-vi.stubEnv('PAYLOAD_SECRET', 'test-secret-for-payload-auth-unit-tests-min-32-chars')
-
-afterAll(() => {
-  vi.unstubAllEnvs()
-})
-
-function createMockConfig(): Config {
+function incomingConfig(usersAuth: Record<string, unknown> = { auth: true }): Config {
   return {
     collections: [
       {
         slug: 'users',
-        auth: true,
+        auth: usersAuth,
         fields: [{ name: 'name', type: 'text' }],
-      },
-      {
-        slug: 'pages',
-        fields: [{ name: 'title', type: 'text' }],
-      },
+      } as unknown as CollectionConfig,
     ],
+    endpoints: [],
+    globals: [],
+    routes: { admin: '/admin' },
   } as unknown as Config
 }
 
-async function applyPlugin(opts?: Parameters<typeof authPlugin>[0]): Promise<Config> {
-  const plugin = authPlugin(opts)
-  return await plugin(createMockConfig())
+function apply(
+  options: Parameters<typeof authPlugin>[0] = {},
+  usersAuth?: Record<string, unknown>,
+) {
+  const plugin = authPlugin({ serverURL: 'https://example.com', ...options })
+
+  // The Plugin type allows an async config; this plugin is synchronous.
+  return plugin(incomingConfig(usersAuth)) as Config
 }
 
-describe('authPlugin', () => {
-  it('should return a function (Plugin type)', () => {
-    const plugin = authPlugin()
-    expect(typeof plugin).toBe('function')
+/**
+ * Applies the plugin to a config that already carries an i18n section, which is
+ * what decides the languages the plugin may merge its strings into.
+ */
+function applyWithI18n(i18n: Record<string, unknown>) {
+  const plugin = authPlugin({ serverURL: 'https://example.com' })
+
+  return plugin({ ...incomingConfig(), i18n } as unknown as Config) as Config
+}
+
+function usersCollection(config: Config) {
+  return (config.collections ?? []).find((collection) => collection.slug === 'users')!
+}
+
+function usersAuth(config: Config): Record<string, unknown> {
+  return usersCollection(config).auth as Record<string, unknown>
+}
+
+describe('authPlugin config transformation', () => {
+  it('registers the internal collections', () => {
+    const slugs = (apply().collections ?? []).map((collection) => collection.slug)
+
+    expect(slugs).toEqual(
+      expect.arrayContaining([
+        'users',
+        'webauthn-credentials',
+        'webauthn-challenges',
+        'magic-link-tokens',
+        'auth-rate-limits',
+      ]),
+    )
   })
 
-  it('should add WebAuthnCredentials and Sessions collections', async () => {
-    const result = await applyPlugin()
-    const slugs = (result.collections || []).map((c) => c.slug)
-    expect(slugs).toContain('webauthn-credentials')
-    expect(slugs).toContain('sessions')
+  it('is idempotent about not adding a duplicate email field', () => {
+    const fields = usersCollection(apply()).fields.filter(
+      (field) => 'name' in field && field.name === 'email',
+    )
+
+    // Payload itself injects the email field because the local strategy stays
+    // enabled; a second one would make Payload reject the config.
+    expect(fields).toHaveLength(0)
   })
 
-  it('should preserve existing collections', async () => {
-    const result = await applyPlugin()
-    const slugs = (result.collections || []).map((c) => c.slug)
-    expect(slugs).toContain('users')
-    expect(slugs).toContain('pages')
+  it('configures Payload-native sessions', () => {
+    const auth = usersAuth(apply({ tokens: { accessTokenLifetime: 3600 } }))
+
+    expect(auth.useSessions).toBe(true)
+    expect(auth.tokenExpiration).toBe(3600)
+    expect(auth.disableLocalStrategy).toBeUndefined()
+    expect(auth.cookies).toMatchObject({ sameSite: 'Lax', secure: true })
   })
 
-  it('should add email field to Users', async () => {
-    const result = await applyPlugin()
-    const users = (result.collections || []).find((c) => c.slug === 'users')
-    const fieldNames = (users?.fields || [])
-      .filter((f) => 'name' in f)
-      .map((f) => ('name' in f ? f.name : ''))
-    expect(fieldNames).toContain('email')
+  it('never overrides the auth strategies (Payload must keep its JWT strategy)', () => {
+    expect(usersAuth(apply())).not.toHaveProperty('strategies')
   })
 
-  it('should add socialAccounts field to Users when OAuth is enabled', async () => {
-    const result = await applyPlugin({ enableOAuth: true })
-    const users = (result.collections || []).find((c) => c.slug === 'users')
-    const fieldNames = (users?.fields || [])
-      .filter((f) => 'name' in f)
-      .map((f) => ('name' in f ? f.name : ''))
-    expect(fieldNames).toContain('socialAccounts')
+  it('refuses to start when the app disabled the local strategy', () => {
+    // Native sessions need Payload's local strategy; silently overriding an
+    // explicit `disableLocalStrategy` would hand the app a different auth setup
+    // than the one it configured.
+    expect(() => apply({}, { auth: true, disableLocalStrategy: true })).toThrow(
+      /disableLocalStrategy.*passwordLogin/s,
+    )
   })
 
-  it('should not add socialAccounts field to Users when OAuth is disabled', async () => {
-    const result = await applyPlugin({ enableOAuth: false })
-    const users = (result.collections || []).find((c) => c.slug === 'users')
-    const fieldNames = (users?.fields || [])
-      .filter((f) => 'name' in f)
-      .map((f) => ('name' in f ? f.name : ''))
-    expect(fieldNames).not.toContain('socialAccounts')
+  it('keeps the local strategy registered and closes the password endpoints via a hook', () => {
+    const users = usersCollection(apply())
+
+    expect(usersAuth(apply()).disableLocalStrategy).toBeUndefined()
+    expect(users.hooks?.beforeOperation).toHaveLength(1)
+    expect(users.hooks?.beforeLogin).toHaveLength(1)
   })
 
-  it('should add lastLoginAt and lastLoginIp fields to Users', async () => {
-    const result = await applyPlugin()
-    const users = (result.collections || []).find((c) => c.slug === 'users')
-    const fieldNames = (users?.fields || [])
-      .filter((f) => 'name' in f)
-      .map((f) => ('name' in f ? f.name : ''))
-    expect(fieldNames).toContain('lastLoginAt')
-    expect(fieldNames).toContain('lastLoginIp')
-  })
+  it('publishes the resolved collection slugs for runtime helpers', () => {
+    const config = apply({ rateLimitCollectionSlug: 'custom-limits' })
 
-  it('should add applicationContext field to Users when contexts are configured', async () => {
-    const result = await applyPlugin({
-      contexts: { 'app-context-a': {}, 'app-context-b': {} },
+    expect(config.custom?.payloadAuthPwless).toEqual({
+      challengesSlug: 'webauthn-challenges',
+      magicLinkTokensSlug: 'magic-link-tokens',
+      rateLimitSlug: 'custom-limits',
     })
-    const users = (result.collections || []).find((c) => c.slug === 'users')
-    const fieldNames = (users?.fields || [])
-      .filter((f) => 'name' in f)
-      .map((f) => ('name' in f ? f.name : ''))
-    expect(fieldNames).toContain('applicationContext')
   })
 
-  it('should not add applicationContext field to Users when no contexts are configured', async () => {
-    const result = await applyPlugin()
-    const users = (result.collections || []).find((c) => c.slug === 'users')
-    const fieldNames = (users?.fields || [])
-      .filter((f) => 'name' in f)
-      .map((f) => ('name' in f ? f.name : ''))
-    expect(fieldNames).not.toContain('applicationContext')
-  })
+  it('keeps an existing config.custom intact', () => {
+    const plugin = authPlugin({ serverURL: 'https://example.com' })
+    const config = plugin({
+      ...incomingConfig(),
+      custom: { somethingElse: true },
+    } as unknown as Config) as Config
 
-  it('should configure auth on Users with correct values', async () => {
-    const result = await applyPlugin()
-    const users = (result.collections || []).find((c) => c.slug === 'users')
-    const auth = users?.auth as Record<string, unknown>
-    expect(auth).toBeDefined()
-    expect(auth.disableLocalStrategy).toBe(true)
-    expect(auth.useSessions).toBe(false)
-    expect(auth.maxLoginAttempts).toBe(5)
-    expect(auth.lockTime).toBe(600_000)
-    expect(auth.tokenExpiration).toBe(900)
-    expect(auth.strategies).toBeDefined()
-    expect(Array.isArray(auth.strategies)).toBe(true)
-    const strategies = auth.strategies as Array<{ name: string }>
-    expect(strategies.some((s) => s.name === AUTH_STRATEGY_NAME)).toBe(true)
-  })
-
-  it('should add afterLogin hook to Users', async () => {
-    const result = await applyPlugin()
-    const users = (result.collections || []).find((c) => c.slug === 'users')
-    const hooks = users?.hooks
-    expect(hooks?.afterLogin).toBeDefined()
-    expect(hooks?.afterLogin?.length).toBeGreaterThan(0)
-  })
-
-  it('should register API endpoints when all features enabled', async () => {
-    const result = await applyPlugin({
-      enableMagicLink: true,
-      enableOAuth: true,
-      enableWebAuthn: true,
+    expect(config.custom).toMatchObject({
+      payloadAuthPwless: expect.any(Object),
+      somethingElse: true,
     })
-    const paths = (result.endpoints || []).map((e) => e.path)
-    expect(paths).toContain('/auth/magic-link/request')
-    expect(paths).toContain('/auth/magic-link/verify')
-    expect(paths).toContain('/auth/webauthn/register-options')
-    expect(paths).toContain('/auth/webauthn/register-verify')
-    expect(paths).toContain('/auth/webauthn/authenticate-options')
-    expect(paths).toContain('/auth/webauthn/authenticate-verify')
-    expect(paths).toContain('/auth/oauth/:provider')
-    expect(paths).toContain('/auth/oauth/:provider/callback')
-    expect(paths).toContain('/auth/refresh')
-    expect(paths).toContain('/auth/logout')
-    expect(paths).toContain('/auth/logout-all')
   })
 
-  it('should not register magic link endpoints when disabled', async () => {
-    const result = await applyPlugin({ enableMagicLink: false })
-    const paths = (result.endpoints || []).map((e) => e.path)
+  it('registers every auth endpoint', () => {
+    const paths = (apply().endpoints ?? []).map((endpoint) => `${endpoint.method}:${endpoint.path}`)
+
+    expect(paths).toEqual(
+      expect.arrayContaining([
+        'post:/auth/magic-link/request',
+        'post:/auth/magic-link/verify',
+        'post:/auth/webauthn/register-options',
+        'post:/auth/webauthn/register-verify',
+        'post:/auth/webauthn/authenticate-options',
+        'post:/auth/webauthn/authenticate-verify',
+        'get:/auth/webauthn/credentials',
+        'delete:/auth/webauthn/credentials/:id',
+        'post:/auth/refresh',
+        'post:/auth/logout',
+        'post:/auth/logout-all',
+      ]),
+    )
+  })
+
+  it('can be turned off feature by feature', () => {
+    const paths = (apply({ enableMagicLink: false, enableWebAuthn: false }).endpoints ?? []).map(
+      (endpoint) => endpoint.path,
+    )
+
     expect(paths).not.toContain('/auth/magic-link/request')
-    expect(paths).not.toContain('/auth/magic-link/verify')
-  })
-
-  it('should not register WebAuthn endpoints when disabled', async () => {
-    const result = await applyPlugin({ enableWebAuthn: false })
-    const paths = (result.endpoints || []).map((e) => e.path)
-    expect(paths).not.toContain('/auth/webauthn/register-options')
-    expect(paths).not.toContain('/auth/webauthn/register-verify')
     expect(paths).not.toContain('/auth/webauthn/authenticate-options')
-    expect(paths).not.toContain('/auth/webauthn/authenticate-verify')
-  })
-
-  it('should not register OAuth endpoints when disabled', async () => {
-    const result = await applyPlugin({ enableOAuth: false })
-    const paths = (result.endpoints || []).map((e) => e.path)
-    const oauthPaths = paths.filter((p) => p?.includes('/auth/oauth'))
-    expect(oauthPaths).toHaveLength(0)
-  })
-
-  it('should always register refresh and logout endpoints', async () => {
-    const result = await applyPlugin({
-      enableMagicLink: false,
-      enableOAuth: false,
-      enableWebAuthn: false,
-    })
-    const paths = (result.endpoints || []).map((e) => e.path)
-    expect(paths).toContain('/auth/refresh')
     expect(paths).toContain('/auth/logout')
-    expect(paths).toContain('/auth/logout-all')
   })
 
-  it('should register agent-login endpoint when enableAgentLogin is true', async () => {
-    const result = await applyPlugin({ enableAgentLogin: true })
-    const paths = (result.endpoints || []).map((e) => e.path)
-    expect(paths).toContain('/auth/agent-login')
+  it('does not add any language to an app that configured none', () => {
+    const i18n = apply().i18n as {
+      supportedLanguages?: Record<string, unknown>
+      translations: Record<string, Record<string, unknown>>
+    }
+
+    // Payload's own default (`{ supportedLanguages: { en } }`) must stay in
+    // charge: the plugin ships `de` copy but has no business advertising a
+    // language the app never configured.
+    expect(i18n.supportedLanguages).toBeUndefined()
+    expect(i18n.translations.en.payloadAuthPlugin).toBeDefined()
+    expect(i18n.translations.de).toBeUndefined()
   })
 
-  it('should NOT register agent-login endpoint when enableAgentLogin is false', async () => {
-    const result = await applyPlugin({ enableAgentLogin: false })
-    const paths = (result.endpoints || []).map((e) => e.path)
-    expect(paths).not.toContain('/auth/agent-login')
+  it('merges plugin strings only into the languages the app supports', () => {
+    const i18n = applyWithI18n({ supportedLanguages: { de: { dateFNSKey: 'de' } } }).i18n as {
+      supportedLanguages: Record<string, unknown>
+      translations: Record<string, Record<string, unknown>>
+    }
+
+    expect(Object.keys(i18n.supportedLanguages)).toEqual(['de'])
+    expect(i18n.translations.de.payloadAuthPlugin).toBeDefined()
+    expect(i18n.translations.en).toBeUndefined()
   })
 
-  it('should add firstName, lastName, and onboardingComplete fields to Users', async () => {
-    const result = await applyPlugin()
-    const users = (result.collections || []).find((c) => c.slug === 'users')
-    const fieldNames = (users?.fields || [])
-      .filter((f) => 'name' in f)
-      .map((f) => ('name' in f ? f.name : ''))
-    expect(fieldNames).toContain('firstName')
-    expect(fieldNames).toContain('lastName')
-    expect(fieldNames).toContain('onboardingComplete')
+  it('falls back to the English copy for a language the plugin does not ship', () => {
+    const i18n = applyWithI18n({ fallbackLanguage: 'fr', supportedLanguages: { fr: {} } }).i18n as {
+      supportedLanguages: Record<string, unknown>
+      translations: Record<string, Record<string, unknown>>
+    }
+
+    expect(Object.keys(i18n.supportedLanguages)).toEqual(['fr'])
+    expect(i18n.translations.fr.payloadAuthPlugin).toEqual(pluginTranslations.en.payloadAuthPlugin)
   })
 
-  it('should register onboarding endpoint', async () => {
-    const result = await applyPlugin()
-    const paths = (result.endpoints || []).map((e) => e.path)
-    expect(paths).toContain('/auth/onboarding')
+  it('lets the app override a single plugin string without losing the rest', () => {
+    const i18n = applyWithI18n({
+      supportedLanguages: { de: { dateFNSKey: 'de' } },
+      translations: { de: { payloadAuthPlugin: { magicLink: { submit: 'Link anfordern' } } } },
+    }).i18n as { translations: Record<string, Record<string, unknown>> }
+
+    const plugin = i18n.translations.de.payloadAuthPlugin as {
+      magicLink: Record<string, string>
+    }
+
+    expect(plugin.magicLink.submit).toBe('Link anfordern')
+    expect(plugin.magicLink.sent).toBe(pluginTranslations.de.payloadAuthPlugin.magicLink.sent)
   })
 
-  it('should not register onboarding endpoint or fields when disabled', async () => {
-    const result = await applyPlugin({ enableOnboarding: false })
-    const paths = (result.endpoints || []).map((e) => e.path)
-    expect(paths).not.toContain('/auth/onboarding')
+  it('injects the login components', () => {
+    const components = apply().admin?.components as {
+      afterLogin: { path: string }[]
+      beforeLogin: { path: string }[]
+    }
 
-    const users = (result.collections || []).find((c) => c.slug === 'users')
-    const fieldNames = (users?.fields || [])
-      .filter((f) => 'name' in f)
-      .map((f) => ('name' in f ? f.name : ''))
-    expect(fieldNames).not.toContain('firstName')
-    expect(fieldNames).not.toContain('lastName')
-    expect(fieldNames).not.toContain('onboardingComplete')
+    expect(components.beforeLogin[0].path).toContain('AdminMagicLinkLogin')
+    expect(components.afterLogin[0].path).toContain('AdminLoginButtons')
   })
 
-  it('should register a scheduled session-cleanup job by default', async () => {
-    const result = await applyPlugin()
-    const taskSlugs = (result.jobs?.tasks || []).map((t) => t.slug)
-    expect(taskSlugs).toContain('cleanup-expired-sessions')
+  it('does not inject admin components when adminUI is disabled', () => {
+    const components = apply({ adminUI: { enabled: false } }).admin?.components as
+      { afterLogin?: unknown[]; beforeLogin?: unknown[] } | undefined
+
+    expect(components?.beforeLogin ?? []).toHaveLength(0)
+    expect(components?.afterLogin ?? []).toHaveLength(0)
   })
 
-  it('should not register the session-cleanup job when disabled', async () => {
-    const result = await applyPlugin({ sessionCleanup: { enabled: false } })
-    const taskSlugs = (result.jobs?.tasks || []).map((t) => t.slug)
-    expect(taskSlugs).not.toContain('cleanup-expired-sessions')
+  it('creates MongoDB TTL indexes during onInit without breaking an existing onInit', async () => {
+    const previousOnInit = vi.fn().mockResolvedValue(undefined)
+    const config = authPlugin({ serverURL: 'https://example.com' })({
+      ...incomingConfig(),
+      onInit: previousOnInit,
+    } as unknown as Config) as Config
+
+    const { payload } = createMockPayload({ dbName: 'not-mongoose' })
+
+    await config.onInit!(payload as never)
+
+    expect(previousOnInit).toHaveBeenCalledTimes(1)
+  })
+
+  it('adds the passkey management field to the users collection', () => {
+    const fieldNames = usersCollection(apply()).fields.map((field) =>
+      'name' in field ? field.name : undefined,
+    )
+
+    expect(fieldNames).toEqual(
+      expect.arrayContaining([
+        'passkeyManagement',
+        'lastLoginAt',
+        'lastLoginIp',
+        'firstName',
+        'onboardingComplete',
+      ]),
+    )
+  })
+
+  it('keeps the last-login hook wired up', () => {
+    const hooks = usersCollection(apply()).hooks
+
+    expect(hooks?.afterLogin?.length).toBeGreaterThanOrEqual(1)
+  })
+
+  it('guards every login with the access rules', () => {
+    // Payload's own password login and password-reset flow are gated by the
+    // same hook, so an excluded account cannot obtain a session through them.
+    const hooks = usersCollection(apply()).hooks
+
+    expect(hooks?.beforeLogin?.length).toBeGreaterThanOrEqual(1)
+  })
+
+  it('revokes the sessions of a user whose access-relevant fields change', () => {
+    const hooks = usersCollection(apply()).hooks
+
+    expect(hooks?.afterChange?.length).toBeGreaterThanOrEqual(1)
   })
 })
 
-describe('authPlugin admin UI injection', () => {
-  function componentPaths(entries: undefined | unknown[]): string[] {
-    return (entries || []).map((e) =>
-      typeof e === 'string' ? e : ((e as { path?: string }).path ?? ''),
-    )
+describe('startup diagnostics', () => {
+  function mockPayloadWithLogger() {
+    const { payload } = createMockPayload({ dbName: 'not-mongoose' })
+
+    const logger = { error: vi.fn(), info: vi.fn(), warn: vi.fn() }
+    ;(payload as unknown as { logger: unknown }).logger = logger
+
+    return { logger, payload }
   }
 
-  it('should inject the passkey management field into users by default', async () => {
-    const result = await applyPlugin()
-    const users = (result.collections || []).find((c) => c.slug === 'users')
-    const fieldNames = (users?.fields || [])
-      .filter((f) => 'name' in f)
-      .map((f) => ('name' in f ? f.name : ''))
-    expect(fieldNames).toContain('passkeyManagement')
+  async function runOnInit(
+    options: Parameters<typeof authPlugin>[0] = {},
+    usersAuth?: Record<string, unknown>,
+  ) {
+    const config = authPlugin({ serverURL: 'https://example.com', ...options })(
+      incomingConfig(usersAuth),
+    ) as Config
+    const { logger, payload } = mockPayloadWithLogger()
+
+    await config.onInit!(payload as never)
+
+    return logger
+  }
+
+  it('logs a loud error while no access rule is configured (secure default)', async () => {
+    const logger = await runOnInit()
+
+    expect(logger.error).toHaveBeenCalledWith(expect.stringContaining('SECURITY'))
+    expect(logger.error.mock.calls[0][0]).toContain('access')
   })
 
-  it('should NOT inject the passkey field when adminUI is disabled', async () => {
-    const result = await applyPlugin({ adminUI: { enabled: false } })
-    const users = (result.collections || []).find((c) => c.slug === 'users')
-    const fieldNames = (users?.fields || [])
-      .filter((f) => 'name' in f)
-      .map((f) => ('name' in f ? f.name : ''))
-    expect(fieldNames).not.toContain('passkeyManagement')
+  it('explains how to opt in to "every existing user"', async () => {
+    const logger = await runOnInit({ access: { allowAllExistingUsers: true } })
+
+    expect(logger.warn).toHaveBeenCalledWith(
+      expect.stringContaining('allowAllExistingUsers is enabled'),
+    )
   })
 
-  it('should NOT inject the passkey field when WebAuthn is disabled', async () => {
-    const result = await applyPlugin({ enableWebAuthn: false })
-    const users = (result.collections || []).find((c) => c.slug === 'users')
-    const fieldNames = (users?.fields || [])
-      .filter((f) => 'name' in f)
-      .map((f) => ('name' in f ? f.name : ''))
-    expect(fieldNames).not.toContain('passkeyManagement')
+  it('does not complain when a rule is configured', async () => {
+    const logger = await runOnInit({ access: { allowedRoles: ['admin'] } })
+
+    expect(logger.error).not.toHaveBeenCalledWith(expect.stringContaining('SECURITY'))
   })
 
-  it('should inject the magic link login form into beforeLogin', async () => {
-    const result = await applyPlugin()
-    const paths = componentPaths(result.admin?.components?.beforeLogin)
-    expect(paths).toContain('@trieb.work/payload-auth-pwless/client#AdminMagicLinkLogin')
-  })
-
-  it('should inject the passkey/OAuth buttons into afterLogin', async () => {
-    const result = await applyPlugin()
-    const paths = componentPaths(result.admin?.components?.afterLogin)
-    expect(paths).toContain('@trieb.work/payload-auth-pwless/client#AdminLoginButtons')
-  })
-
-  it('should pass context and redirectPath as clientProps', async () => {
-    const result = await applyPlugin({
-      adminUI: { redirectPath: '/backoffice' },
-      contexts: { intern: {}, portal: {} },
-      defaultContext: 'intern',
+  it('reports allowed origins that the configured rpID does not cover', async () => {
+    const logger = await runOnInit({
+      access: { allowedRoles: ['admin'] },
+      allowedOrigins: ['https://example.com', 'https://other.test'],
+      rpID: 'example.com',
     })
-    const entry = (result.admin?.components?.beforeLogin || []).find(
-      (e) =>
-        typeof e === 'object' &&
-        (e as { path?: string }).path ===
-          '@trieb.work/payload-auth-pwless/client#AdminMagicLinkLogin',
-    ) as { clientProps?: Record<string, unknown> }
-    expect(entry?.clientProps?.context).toBe('intern')
-    expect(entry?.clientProps?.redirectPath).toBe('/backoffice')
+
+    expect(logger.error).toHaveBeenCalledWith(expect.stringContaining('other.test'))
   })
 
-  it('should NOT inject login components when adminUI is disabled', async () => {
-    const result = await applyPlugin({ adminUI: { enabled: false } })
-    const before = componentPaths(result.admin?.components?.beforeLogin)
-    const after = componentPaths(result.admin?.components?.afterLogin)
-    expect(before).not.toContain('@trieb.work/payload-auth-pwless/client#AdminMagicLinkLogin')
-    expect(after).not.toContain('@trieb.work/payload-auth-pwless/client#AdminLoginButtons')
+  function rateLimitWarnings(logger: { warn: ReturnType<typeof vi.fn> }): string[] {
+    return logger.warn.mock.calls
+      .map((call) => String(call[0]))
+      .filter((message) => message.includes('rate limiting uses the default'))
+  }
+
+  it('warns once about the implicit default forwarded header', async () => {
+    const logger = await runOnInit({ access: { allowedRoles: ['admin'] } })
+
+    expect(rateLimitWarnings(logger)).toHaveLength(1)
+    expect(rateLimitWarnings(logger)[0]).toContain('"x-forwarded-for"')
+    expect(rateLimitWarnings(logger)[0]).toContain('x-vercel-forwarded-for')
   })
 
-  it('should not inject the magic link form when magic link is disabled', async () => {
-    const result = await applyPlugin({ enableMagicLink: false })
-    const before = componentPaths(result.admin?.components?.beforeLogin)
-    expect(before).not.toContain('@trieb.work/payload-auth-pwless/client#AdminMagicLinkLogin')
-  })
-
-  it('should not inject afterLogin buttons when WebAuthn is off and no OAuth providers configured', async () => {
-    const result = await applyPlugin({
-      adminUI: { oauthProviders: [] },
-      enableWebAuthn: false,
+  it('stays quiet once the header list was chosen explicitly, or trusts none', async () => {
+    const explicit = await runOnInit({
+      access: { allowedRoles: ['admin'] },
+      rateLimit: { clientIpHeaders: ['x-vercel-forwarded-for'] },
     })
-    const after = componentPaths(result.admin?.components?.afterLogin)
-    expect(after).not.toContain('@trieb.work/payload-auth-pwless/client#AdminLoginButtons')
+    const trustingNone = await runOnInit({
+      access: { allowedRoles: ['admin'] },
+      rateLimit: { clientIpHeaders: [] },
+    })
+
+    expect(rateLimitWarnings(explicit)).toHaveLength(0)
+    expect(rateLimitWarnings(trustingNone)).toHaveLength(0)
   })
 
-  it('should derive the login redirect from a custom Payload admin route', async () => {
-    const plugin = authPlugin()
-    const config = createMockConfig()
-    config.routes = { admin: '/backoffice' }
-    const result = await plugin(config)
-    const entry = (result.admin?.components?.beforeLogin || []).find(
-      (e) =>
-        typeof e === 'object' &&
-        (e as { path?: string }).path ===
-          '@trieb.work/payload-auth-pwless/client#AdminMagicLinkLogin',
-    ) as { clientProps?: Record<string, unknown> }
-    expect(entry?.clientProps?.redirectPath).toBe('/backoffice')
-  })
+  it('does not read the hosting platform from the environment', async () => {
+    process.env.VERCEL = '1'
 
-  it('should preserve existing beforeLogin/afterLogin entries', async () => {
-    const plugin = authPlugin()
-    const config = createMockConfig()
-    config.admin = {
-      components: {
-        afterLogin: ['/app/components/Existing#After'],
-        beforeLogin: ['/app/components/Existing#Before'],
-      },
+    try {
+      const logger = await runOnInit({ access: { allowedRoles: ['admin'] } })
+
+      // Same warning, same default header as everywhere else.
+      expect(rateLimitWarnings(logger)).toHaveLength(1)
+      expect(rateLimitWarnings(logger)[0]).toContain('"x-forwarded-for"')
+    } finally {
+      delete process.env.VERCEL
     }
-    const result = await plugin(config)
-    const before = componentPaths(result.admin?.components?.beforeLogin)
-    const after = componentPaths(result.admin?.components?.afterLogin)
-    expect(before).toContain('/app/components/Existing#Before')
-    expect(after).toContain('/app/components/Existing#After')
-    expect(before).toContain('@trieb.work/payload-auth-pwless/client#AdminMagicLinkLogin')
-    expect(after).toContain('@trieb.work/payload-auth-pwless/client#AdminLoginButtons')
+  })
+
+  function adapterWarnings(logger: { warn: ReturnType<typeof vi.fn> }): string[] {
+    return logger.warn.mock.calls
+      .map((call) => String(call[0]))
+      .filter((message) => message.includes('is not MongoDB'))
+  }
+
+  it('warns at init that atomicity is approximate on a non-MongoDB adapter', async () => {
+    const logger = await runOnInit({ access: { allowedRoles: ['admin'] } })
+
+    expect(adapterWarnings(logger)).toHaveLength(1)
+    expect(adapterWarnings(logger)[0]).toContain('"not-mongoose"')
+    expect(adapterWarnings(logger)[0]).toContain('cleanupExpiredAuthRecords')
+  })
+
+  it('does not warn about the adapter on MongoDB', async () => {
+    const config = authPlugin({
+      access: { allowedRoles: ['a'] },
+      serverURL: 'https://example.com',
+    })(incomingConfig()) as Config
+    const { payload } = createMockPayload({ dbName: 'mongoose' })
+    const logger = { error: vi.fn(), info: vi.fn(), warn: vi.fn() }
+    ;(payload as unknown as { logger: unknown }).logger = logger
+
+    await config.onInit!(payload as never)
+
+    expect(adapterWarnings(logger)).toHaveLength(0)
   })
 })

@@ -1,164 +1,255 @@
-import { afterAll, describe, expect, it, vi } from 'vitest'
+import { describe, expect, it } from 'vitest'
 
 import {
   DEFAULT_ACCESS_TOKEN_LIFETIME,
+  DEFAULT_CHALLENGES_COLLECTION_SLUG,
+  DEFAULT_MAGIC_LINK_TOKENS_COLLECTION_SLUG,
   DEFAULT_MAGIC_LINK_VALIDITY,
-  DEFAULT_SESSION_LIFETIME,
+  DEFAULT_MAX_PASSKEYS_PER_USER,
+  DEFAULT_RATE_LIMITS,
+  DEFAULT_RATE_LIMITS_COLLECTION_SLUG,
+  DEFAULT_WEBAUTHN_COLLECTION_SLUG,
+  resolveConfiguredOAuthProviders,
   resolveOptions,
 } from './types'
 
-afterAll(() => {
-  vi.unstubAllEnvs()
-})
-
-describe('default lifetimes', () => {
-  it('access token lifetime should be 15 minutes (900 seconds)', () => {
-    expect(DEFAULT_ACCESS_TOKEN_LIFETIME).toBe(900)
+describe('defaults', () => {
+  it("matches Payload's own token lifetime so sessions behave identically", () => {
+    expect(DEFAULT_ACCESS_TOKEN_LIFETIME).toBe(7200)
   })
 
-  it('magic link validity should be 15 minutes (900 seconds)', () => {
-    expect(DEFAULT_MAGIC_LINK_VALIDITY).toBe(900)
+  it('keeps the magic link valid for 15 minutes', () => {
+    expect(DEFAULT_MAGIC_LINK_VALIDITY).toBe(15 * 60)
   })
 
-  it('default session lifetime should be 7 days', () => {
-    expect(DEFAULT_SESSION_LIFETIME).toBe(7 * 24 * 60 * 60)
+  it('uses unambiguous collection slugs', () => {
+    expect(DEFAULT_WEBAUTHN_COLLECTION_SLUG).toBe('webauthn-credentials')
+    expect(DEFAULT_CHALLENGES_COLLECTION_SLUG).toBe('webauthn-challenges')
+    expect(DEFAULT_MAGIC_LINK_TOKENS_COLLECTION_SLUG).toBe('magic-link-tokens')
+    expect(DEFAULT_RATE_LIMITS_COLLECTION_SLUG).toBe('auth-rate-limits')
   })
 })
 
 describe('resolveOptions', () => {
-  it('should apply defaults for empty options', () => {
-    vi.stubEnv('NEXT_PUBLIC_SERVER_URL', '')
+  it('is secure by default', () => {
+    const options = resolveOptions({ serverURL: 'https://example.com' })
 
-    const resolved = resolveOptions({})
-    expect(resolved.serverURL).toBe('http://localhost:3000')
-    expect(resolved.enableWebAuthn).toBe(true)
-    expect(resolved.enableMagicLink).toBe(true)
-    expect(resolved.enableOAuth).toBe(false)
-    expect(resolved.enableOnboarding).toBe(true)
-    expect(resolved.enableAgentLogin).toBe(false)
-    expect(resolved.rpName).toBe('Payload')
-    expect(resolved.rpID).toBe('localhost')
-    expect(resolved.allowedOrigins).toEqual(['http://localhost:3000'])
-    expect(resolved.usersSlug).toBe('users')
-    expect(resolved.sessionsSlug).toBe('sessions')
-    expect(resolved.contexts).toEqual({})
-    expect(resolved.defaultContext).toBeUndefined()
-    expect(resolved.magicLink.autoCreateUsers).toBe(false)
-    expect(resolved.sessionCleanup.enabled).toBe(true)
-    expect(resolved.sessionCleanup.cron).toBe('0 2 * * *')
-  })
-
-  it('should use provided serverURL', () => {
-    const resolved = resolveOptions({ serverURL: 'https://app.example.com' })
-    expect(resolved.serverURL).toBe('https://app.example.com')
-    expect(resolved.rpID).toBe('app.example.com')
-    expect(resolved.allowedOrigins).toEqual(['https://app.example.com'])
-  })
-
-  it('should use NEXT_PUBLIC_SERVER_URL env var when no serverURL provided', () => {
-    vi.stubEnv('NEXT_PUBLIC_SERVER_URL', 'https://env.example.com')
-    const resolved = resolveOptions({})
-    expect(resolved.serverURL).toBe('https://env.example.com')
-    vi.stubEnv('NEXT_PUBLIC_SERVER_URL', '')
-  })
-
-  it('should respect explicit feature flags', () => {
-    const resolved = resolveOptions({
-      enableMagicLink: false,
-      enableOAuth: false,
-      enableOnboarding: false,
-      enableWebAuthn: false,
+    // Registration is never open unless the app asks for it.
+    expect(options.magicLink.autoCreateUsers).toBe(false)
+    expect(options.oauth.autoCreateUsers).toBe(false)
+    // OAuth is the easiest way to get unprovisioned accounts.
+    expect(options.enableOAuth).toBe(false)
+    // Passkeys must be a second factor, not just "something you have".
+    expect(options.webauthn.userVerification).toBe('required')
+    expect(options.webauthn.maxPerUser).toBe(DEFAULT_MAX_PASSKEYS_PER_USER)
+    expect(options.webauthn.promptAfterLogin).toBe(true)
+    expect(options.rateLimit.enabled).toBe(true)
+    expect(options.access).toEqual({
+      allowAllExistingUsers: false,
+      allowedDomains: [],
+      allowedRoles: [],
+      isAllowed: undefined,
+      resolveRoles: undefined,
+      revokeSessionsOnAccessChange: true,
+      revokeSessionsOnFields: [],
+      roleDocumentKeys: ['slug', 'id'],
+      roleFields: ['role'],
     })
-    expect(resolved.enableWebAuthn).toBe(false)
-    expect(resolved.enableMagicLink).toBe(false)
-    expect(resolved.enableOAuth).toBe(false)
-    expect(resolved.enableOnboarding).toBe(false)
+    // No access rule configured means deny — the operator has to opt in.
+    expect(options.accountLockout.blockPasswordlessLogins).toBe(false)
+    expect(options.webauthn.registrationMaxSessionAgeSeconds).toBe(600)
   })
 
-  it('should use provided rpName and rpID', () => {
-    const resolved = resolveOptions({
-      rpID: 'custom.example.com',
-      rpName: 'Custom RP',
-      serverURL: 'https://custom.example.com',
+  it('derives cookie security from the server URL, not NODE_ENV', () => {
+    expect(resolveOptions({ serverURL: 'https://example.com' }).cookieSecure).toBe(true)
+    expect(resolveOptions({ serverURL: 'http://localhost:3007' }).cookieSecure).toBe(false)
+    expect(
+      resolveOptions({ cookies: { secure: true }, serverURL: 'http://localhost:3007' })
+        .cookieSecure,
+    ).toBe(true)
+  })
+
+  it('derives the relying party id from the server URL', () => {
+    const derived = resolveOptions({ serverURL: 'https://www.example.com' })
+
+    expect(derived.rpID).toBe('www.example.com')
+    // Only a *configured* rpID wins over the request host.
+    expect(derived.rpIDExplicit).toBe(false)
+
+    const configured = resolveOptions({
+      rpID: 'example.com',
+      serverURL: 'https://www.example.com',
     })
-    expect(resolved.rpName).toBe('Custom RP')
-    expect(resolved.rpID).toBe('custom.example.com')
+
+    expect(configured.rpID).toBe('example.com')
+    expect(configured.rpIDExplicit).toBe(true)
   })
 
-  it('should use provided allowedOrigins', () => {
-    const resolved = resolveOptions({
-      allowedOrigins: ['https://a.com', 'https://b.com'],
-      serverURL: 'https://a.com',
-    })
-    expect(resolved.allowedOrigins).toEqual(['https://a.com', 'https://b.com'])
+  it('reads the relationship role keys an app configured, not a guessed list', () => {
+    // The default is deliberately short: only the documented `slug` plus the
+    // document id.
+    expect(resolveOptions({ serverURL: 'https://example.com' }).access.roleDocumentKeys).toEqual([
+      'slug',
+      'id',
+    ])
+
+    expect(
+      resolveOptions({
+        access: { roleDocumentKeys: ['name'] },
+        serverURL: 'https://example.com',
+      }).access.roleDocumentKeys,
+    ).toEqual(['name'])
   })
 
-  it('should resolve per-context session lifetimes', () => {
-    const resolved = resolveOptions({
-      contexts: {
-        app: { sessionLifetime: 30 * 24 * 60 * 60 },
-        backoffice: { sessionLifetime: 8 * 60 * 60 },
-        portal: {},
+  it('normalises allowed origins so a trailing slash cannot defeat the allowlist', () => {
+    expect(
+      resolveOptions({
+        allowedOrigins: ['https://example.com/', 'https://example.com'],
+        serverURL: 'https://example.com',
+      }).allowedOrigins,
+    ).toEqual(['https://example.com'])
+  })
+
+  it('fails closed when no production serverURL is configured', () => {
+    const previous = process.env.NEXT_PUBLIC_SERVER_URL
+    const previousEnv = process.env.NODE_ENV
+    delete process.env.NEXT_PUBLIC_SERVER_URL
+
+    try {
+      // @ts-expect-error NODE_ENV is writable at runtime
+      process.env.NODE_ENV = 'production'
+
+      expect(() => resolveOptions({})).toThrow(/serverURL/)
+      // An explicit value is fine, and so is the env var.
+      expect(resolveOptions({ serverURL: 'https://example.com' }).serverURL).toBe(
+        'https://example.com',
+      )
+
+      process.env.NEXT_PUBLIC_SERVER_URL = 'https://from-env.example.com'
+      expect(resolveOptions({}).serverURL).toBe('https://from-env.example.com')
+    } finally {
+      // @ts-expect-error restore the test environment
+      process.env.NODE_ENV = previousEnv
+      if (previous === undefined) {
+        delete process.env.NEXT_PUBLIC_SERVER_URL
+      } else {
+        process.env.NEXT_PUBLIC_SERVER_URL = previous
+      }
+    }
+  })
+
+  it('never sniffs the hosting platform for the client IP headers', () => {
+    const previous = process.env.VERCEL
+
+    try {
+      process.env.VERCEL = '1'
+      const resolved = resolveOptions({ serverURL: 'https://example.com' }).rateLimit
+
+      // The default is the same everywhere; platform specifics are explicit
+      // configuration (see the README examples).
+      expect(resolved.clientIpHeaders).toEqual(['x-forwarded-for'])
+      expect(resolved.clientIpHeadersExplicit).toBe(false)
+    } finally {
+      if (previous === undefined) {
+        delete process.env.VERCEL
+      } else {
+        process.env.VERCEL = previous
+      }
+    }
+  })
+
+  it('records whether the client IP headers were configured explicitly', () => {
+    const explicit = resolveOptions({
+      rateLimit: { clientIpHeaders: ['x-vercel-forwarded-for'] },
+      serverURL: 'https://example.com',
+    }).rateLimit
+
+    expect(explicit.clientIpHeaders).toEqual(['x-vercel-forwarded-for'])
+    expect(explicit.clientIpHeadersExplicit).toBe(true)
+  })
+
+  it('keeps password login, OAuth email linking and the reset limits secure by default', () => {
+    const resolved = resolveOptions({ serverURL: 'https://example.com' })
+
+    expect(resolved.passwordLogin).toEqual({ enabled: false })
+    expect(resolved.oauth.linkByEmail).toBe(false)
+    expect(resolved.rateLimit.passwordResetPerEmail).toEqual(
+      DEFAULT_RATE_LIMITS.passwordResetPerEmail,
+    )
+    expect(resolved.rateLimit.passwordResetPerIp).toEqual(DEFAULT_RATE_LIMITS.passwordResetPerIp)
+    expect(resolved.apiRoute).toBe('/api')
+  })
+
+  it('applies the documented rate limit defaults', () => {
+    const { rateLimit } = resolveOptions({ serverURL: 'https://example.com' })
+
+    expect(rateLimit.magicLinkRequestPerEmail).toEqual(DEFAULT_RATE_LIMITS.magicLinkRequestPerEmail)
+    expect(rateLimit.magicLinkRequestPerIp).toEqual(DEFAULT_RATE_LIMITS.magicLinkRequestPerIp)
+    expect(rateLimit.passkeyOptionsPerIp).toEqual(DEFAULT_RATE_LIMITS.passkeyOptionsPerIp)
+  })
+
+  it('honours explicit configuration', () => {
+    const options = resolveOptions({
+      access: {
+        allowedDomains: ['example.com'],
+        allowedRoles: ['admin'],
+        roleFields: ['accessLevel'],
       },
+      enableOAuth: true,
+      magicLink: { autoCreateUsers: true },
+      rateLimit: { enabled: false, magicLinkRequestPerEmail: { max: 1, windowSeconds: 60 } },
+      serverURL: 'https://example.com',
+      tokens: { accessTokenLifetime: 90 * 24 * 60 * 60, magicLinkValidity: 600 },
+      webauthn: { maxPerUser: 5, promptAfterLogin: false, promptReminderDays: 7 },
     })
-    expect(resolved.tokens.sessionLifetimes).toEqual({
-      app: 30 * 24 * 60 * 60,
-      backoffice: 8 * 60 * 60,
-      portal: DEFAULT_SESSION_LIFETIME,
-    })
+
+    expect(options.access.allowedRoles).toEqual(['admin'])
+    expect(options.access.roleFields).toEqual(['accessLevel'])
+    expect(options.enableOAuth).toBe(true)
+    expect(options.magicLink.autoCreateUsers).toBe(true)
+    expect(options.rateLimit.enabled).toBe(false)
+    expect(options.rateLimit.magicLinkRequestPerEmail).toEqual({ max: 1, windowSeconds: 60 })
+    expect(options.tokens.accessTokenLifetime).toBe(90 * 24 * 60 * 60)
+    expect(options.tokens.magicLinkValidity).toBe(600)
+    expect(options.webauthn.maxPerUser).toBe(5)
+    expect(options.webauthn.promptReminderDays).toBe(7)
   })
 
-  it('should default defaultContext to the first configured context', () => {
-    const resolved = resolveOptions({
-      contexts: {
-        app: {},
-        backoffice: {},
-      },
+  it('resolves OAuth providers from an explicit allowlist only', () => {
+    const options = resolveOptions({
+      adminUI: { oauthProviders: ['google'] },
+      enableOAuth: true,
+      serverURL: 'https://example.com',
     })
-    expect(resolved.defaultContext).toBe('app')
+
+    expect(options.adminUI.oauthProviders).toEqual(['google'])
+  })
+})
+
+describe('resolveConfiguredOAuthProviders', () => {
+  it('returns nothing when no credentials are configured', () => {
+    const previousGoogle = process.env.GOOGLE_OAUTH_CLIENT_ID
+    const previousGoogleSecret = process.env.GOOGLE_OAUTH_CLIENT_SECRET
+    delete process.env.GOOGLE_OAUTH_CLIENT_ID
+    delete process.env.GOOGLE_OAUTH_CLIENT_SECRET
+
+    try {
+      expect(resolveConfiguredOAuthProviders({})).toEqual([])
+    } finally {
+      if (previousGoogle) {
+        process.env.GOOGLE_OAUTH_CLIENT_ID = previousGoogle
+      }
+      if (previousGoogleSecret) {
+        process.env.GOOGLE_OAUTH_CLIENT_SECRET = previousGoogleSecret
+      }
+    }
   })
 
-  it('should respect an explicit defaultContext', () => {
-    const resolved = resolveOptions({
-      contexts: {
-        app: {},
-        backoffice: {},
-      },
-      defaultContext: 'backoffice',
-    })
-    expect(resolved.defaultContext).toBe('backoffice')
-  })
-
-  it('should respect custom collection slugs', () => {
-    const resolved = resolveOptions({
-      sessionsCollectionSlug: 'auth-sessions',
-      usersCollectionSlug: 'customers',
-    })
-    expect(resolved.usersSlug).toBe('customers')
-    expect(resolved.sessionsSlug).toBe('auth-sessions')
-  })
-
-  it('should default adminRoute to /admin and onboardingPath to undefined', () => {
-    const resolved = resolveOptions({})
-    expect(resolved.adminRoute).toBe('/admin')
-    expect(resolved.onboardingPath).toBeUndefined()
-  })
-
-  it('should pass through a configured onboarding path', () => {
-    const resolved = resolveOptions({ onboarding: { path: '/welcome' } })
-    expect(resolved.onboardingPath).toBe('/welcome')
-
-    const fn = ({ context }: { context?: string }) => `/${context}/welcome`
-    const resolvedFn = resolveOptions({ onboarding: { path: fn } })
-    expect(resolvedFn.onboardingPath).toBe(fn)
-  })
-
-  it('should respect a custom default session lifetime', () => {
-    const resolved = resolveOptions({
-      contexts: { app: {} },
-      tokens: { defaultSessionLifetime: 60 },
-    })
-    expect(resolved.tokens.defaultSessionLifetime).toBe(60)
-    expect(resolved.tokens.sessionLifetimes.app).toBe(60)
+  it('detects credentials from plugin options', () => {
+    expect(
+      resolveConfiguredOAuthProviders({
+        providers: { google: { clientId: 'id', clientSecret: 'secret' } },
+      }),
+    ).toEqual(['google'])
   })
 })

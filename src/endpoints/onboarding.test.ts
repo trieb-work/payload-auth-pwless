@@ -27,7 +27,9 @@ function makeReq(
       ...overrides.payload,
     },
     user:
-      overrides.user !== undefined ? overrides.user : { id: 'user-1', email: 'user@example.com' },
+      overrides.user !== undefined ?
+        overrides.user
+      : { id: 'user-1', collection: 'users', email: 'user@example.com' },
   } as unknown as PayloadRequest
 }
 
@@ -57,7 +59,7 @@ describe('createOnboardingEndpoints', () => {
           throw new Error('bad json')
         },
         payload: { logger: { error: vi.fn(), info: vi.fn(), warn: vi.fn() } },
-        user: { id: 'user-1' },
+        user: { id: 'user-1', collection: 'users' },
       } as unknown as PayloadRequest
 
       const response = await handler(req)
@@ -175,7 +177,7 @@ describe('createOnboardingEndpoints', () => {
         { firstName: 'Jane', lastName: 'Doe' },
         {
           payload: { logger: { error: vi.fn(), info: vi.fn(), warn: vi.fn() }, update: mockUpdate },
-          user: { id: 'specific-user-id', email: 'jane@example.com' },
+          user: { id: 'specific-user-id', collection: 'users', email: 'jane@example.com' },
         },
       )
 

@@ -177,13 +177,30 @@ Object first, message string second (Pino syntax).
 
 ## Security rules
 
-- Never bypass or weaken the rate-limiting logic on `magic-link` or `refresh`
-  endpoints without a documented justification.
+- Never bypass or weaken the rate-limiting logic on the magic link, passkey or
+  refresh endpoints without a documented justification.
 - Never remove the `allowedHostnames` check in the agent-login endpoint.
 - Always validate `returnUrl` values as same-origin, path-relative URLs before
   using them in a redirect.
-- Do not re-enable Payload's built-in email+password local strategy
-  (`disableLocalStrategy` must remain `true`).
+- Never override `auth.strategies` and never set `auth.disableLocalStrategy`:
+  Payload only registers its `local-jwt` strategy, the `sessions` array field
+  and the refresh behaviour while the local strategy is enabled. Session tokens
+  must be created through `issuePayloadSession()` so they are verifiable by
+  Payload.
+- Never trust a user id from a request body — bind credentials, sessions and
+  magic links to the authenticated session user.
+- Keep the magic link request response identical for existing, unknown and
+  disallowed addresses (no account enumeration).
+- Every path that can end in a session — including Payload's own
+  `/api/<users>/refresh-token` — must run the access rules (`evaluateAccess`). A
+  new door needs a test that proves a denied user gets no session through it.
+- Payload's password endpoints stay closed unless `passwordLogin.enabled` is
+  set; they are shut by the `beforeOperation` hook, not by
+  `disableLocalStrategy`.
+- Never key a rate limit on a client-chosen value (`User-Agent`, an unvalidated
+  header). Requests without a trusted IP share one constant bucket.
+- Fields that only the plugin may write (`socialAccounts`, `lastLogin*`) carry
+  field-level `access`; `admin.readOnly` is not a permission.
 
 ### Supply chain and tooling
 

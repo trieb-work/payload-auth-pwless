@@ -14,9 +14,8 @@ import {
 
 import type { ResolvedAuthPluginOptions } from '../types'
 
-import { getClientIp } from '../utilities/getClientIp'
 import { asLoosePayload, type LooseDoc } from '../utilities/loosePayload'
-import { buildAuthCookieHeader, createSession } from '../utilities/session'
+import { issuePayloadSession } from '../utilities/nativeSession'
 import { signChallengeToken, verifyChallengeToken } from '../utilities/tokens'
 import { resolveWebAuthnRP } from '../utilities/webauthnRP'
 
@@ -470,51 +469,19 @@ export function createWebAuthnEndpoints(
                 collection: options.usersSlug,
               })) as LooseDoc
 
-          // Create session and return tokens
-          const session = await createSession({
-            clientIp: getClientIp(req),
+          // Native Payload session. The beforeLogin access guard runs inside, and
+          // the afterLogin hook records the last login.
+          const session = await issuePayloadSession({
+            loginMethod: 'passkey-login',
             payload,
-            sessionsSlug: options.sessionsSlug,
-            tokenConfig: options.tokens,
-            user: {
-              id: String(user.id),
-              applicationContext: user.applicationContext as null | string | undefined,
-              email: user.email as string,
-            },
-            userAgent: req.headers?.get?.('user-agent') || undefined,
+            req,
+            respectLockout: options.accountLockout.blockPasswordlessLogins,
+            userId: String(user.id),
             usersSlug: options.usersSlug,
           })
 
-          // Update last login
-          await asLoosePayload(payload).update({
-            id: String(user.id),
-            collection: options.usersSlug,
-            context: { skipHooks: true },
-            data: {
-              lastLoginAt: new Date().toISOString(),
-              lastLoginIp: getClientIp(req),
-            },
-          })
-
           const headers = new Headers({ 'Content-Type': 'application/json' })
-          headers.append(
-            'Set-Cookie',
-            buildAuthCookieHeader(
-              'payload-token',
-              session.accessToken,
-              options.tokens.accessTokenLifetime,
-              options.cookieSecure,
-            ),
-          )
-          headers.append(
-            'Set-Cookie',
-            buildAuthCookieHeader(
-              'refresh-token',
-              session.refreshToken,
-              Math.floor((session.expiresAt.getTime() - Date.now()) / 1000),
-              options.cookieSecure,
-            ),
-          )
+          headers.append('Set-Cookie', session.cookie)
 
           const needsOnboarding =
             options.enableOnboarding &&
