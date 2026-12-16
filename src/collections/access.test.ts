@@ -2,10 +2,10 @@ import type { CollectionConfig } from 'payload'
 
 import { describe, expect, it } from 'vitest'
 
-import { buildAuthRateLimitsCollection } from './AuthRateLimits'
-import { buildMagicLinkTokensCollection } from './MagicLinkTokens'
-import { buildWebAuthnChallengesCollection } from './WebAuthnChallenges'
-import { buildWebAuthnCredentialsCollection } from './WebAuthnCredentials'
+import { buildAuthRateLimitsCollection } from './AuthRateLimits.js'
+import { buildMagicLinkTokensCollection } from './MagicLinkTokens.js'
+import { buildWebAuthnChallengesCollection } from './WebAuthnChallenges.js'
+import { buildWebAuthnCredentialsCollection } from './WebAuthnCredentials.js'
 
 const collections: { config: CollectionConfig; name: string }[] = [
   {

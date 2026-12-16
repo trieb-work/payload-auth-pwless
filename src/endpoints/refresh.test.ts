@@ -9,9 +9,13 @@ vi.mock('payload', async (importOriginal) => {
 
 import { refreshOperation } from 'payload'
 
-import { createMockPayload, makeRequest, type MockPayload } from '../../tests/helpers/mockPayload'
-import { resolveOptions } from '../types'
-import { createRefreshEndpoints } from './refresh'
+import {
+  createMockPayload,
+  makeRequest,
+  type MockPayload,
+} from '../../tests/helpers/mockPayload.js'
+import { resolveOptions } from '../types.js'
+import { createRefreshEndpoints } from './refresh.js'
 
 const SERVER_URL = 'http://localhost:3006'
 

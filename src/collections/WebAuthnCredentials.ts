@@ -1,6 +1,6 @@
 import type { CollectionConfig } from 'payload'
 
-import { asCollectionSlug } from '../utilities/collectionSlug'
+import { asCollectionSlug } from '../utilities/collectionSlug.js'
 
 /**
  * Stores WebAuthn/Passkey credentials. Each document represents one registered

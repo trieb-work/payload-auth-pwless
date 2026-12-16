@@ -3,13 +3,13 @@ import type { Endpoint, PayloadRequest } from 'payload'
 import { refreshOperation } from 'payload'
 import { generatePayloadCookie } from 'payload/shared'
 
-import type { ResolvedAuthPluginOptions } from '../types'
+import type { ResolvedAuthPluginOptions } from '../types.js'
 
-import { isSessionUserForCollection } from '../utilities/access'
-import { asCollectionSlug } from '../utilities/collectionSlug'
-import { authJson } from '../utilities/cookies'
-import { getClientIdentifier, getClientIp } from '../utilities/getClientIp'
-import { consumeRateLimit, rateLimitHeaders } from '../utilities/rateLimiter'
+import { isSessionUserForCollection } from '../utilities/access.js'
+import { asCollectionSlug } from '../utilities/collectionSlug.js'
+import { authJson } from '../utilities/cookies.js'
+import { getClientIdentifier, getClientIp } from '../utilities/getClientIp.js'
+import { consumeRateLimit, rateLimitHeaders } from '../utilities/rateLimiter.js'
 
 /**
  * Token refresh endpoint:

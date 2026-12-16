@@ -22,10 +22,10 @@ import {
   makeRequest,
   type MockDoc,
   type MockPayload,
-} from '../../tests/helpers/mockPayload'
-import { CHALLENGE_COOKIE_NAME, resolveOptions } from '../types'
-import { toWebAuthnUserHandle } from '../utilities/webauthnHelpers'
-import { createWebAuthnEndpoints } from './webauthn'
+} from '../../tests/helpers/mockPayload.js'
+import { CHALLENGE_COOKIE_NAME, resolveOptions } from '../types.js'
+import { toWebAuthnUserHandle } from '../utilities/webauthnHelpers.js'
+import { createWebAuthnEndpoints } from './webauthn.js'
 
 beforeAll(() => {
   vi.stubEnv('PAYLOAD_SECRET', 'test-secret-for-payload-auth-unit-tests-min-32-chars')

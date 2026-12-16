@@ -2,9 +2,13 @@ import type { PayloadRequest } from 'payload'
 
 import { describe, expect, it, vi } from 'vitest'
 
-import { createMockPayload, makeRequest, type MockPayload } from '../../tests/helpers/mockPayload'
-import { resolveOptions } from '../types'
-import { createBeforeOperationGuard } from './beforeOperation'
+import {
+  createMockPayload,
+  makeRequest,
+  type MockPayload,
+} from '../../tests/helpers/mockPayload.js'
+import { resolveOptions } from '../types.js'
+import { createBeforeOperationGuard } from './beforeOperation.js'
 
 const SERVER_URL = 'http://localhost:3006'
 

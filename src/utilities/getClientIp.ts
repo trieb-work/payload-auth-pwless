@@ -1,6 +1,6 @@
 import type { PayloadRequest } from 'payload'
 
-import { DEFAULT_CLIENT_IP_HEADERS } from '../types'
+import { DEFAULT_CLIENT_IP_HEADERS } from '../types.js'
 
 export interface ClientIpOptions {
   /**

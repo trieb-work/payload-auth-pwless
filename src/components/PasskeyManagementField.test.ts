@@ -16,7 +16,7 @@ vi.mock('@simplewebauthn/browser', () => ({
   startRegistration: vi.fn(),
 }))
 
-const { PasskeyManagementField } = await import('./PasskeyManagementField')
+const { PasskeyManagementField } = await import('./PasskeyManagementField.js')
 
 describe('PasskeyManagementField on the create view', () => {
   it("does not expose the signed-in user's own passkeys", () => {

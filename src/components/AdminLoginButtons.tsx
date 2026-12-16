@@ -14,8 +14,12 @@
 
 import React, { useState } from 'react'
 
-import { authenticateWithPasskey, DEFAULT_API_BASE, passkeyErrorKey } from './shared/passkeyClient'
-import { usePluginT } from './shared/usePluginT'
+import {
+  authenticateWithPasskey,
+  DEFAULT_API_BASE,
+  passkeyErrorKey,
+} from './shared/passkeyClient.js'
+import { usePluginT } from './shared/usePluginT.js'
 
 export interface AdminLoginButtonsProps {
   /**

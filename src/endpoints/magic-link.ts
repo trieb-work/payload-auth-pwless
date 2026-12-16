@@ -1,26 +1,26 @@
 import type { Endpoint, PayloadRequest } from 'payload'
 
-import type { ResolvedAuthPluginOptions } from '../types'
+import type { ResolvedAuthPluginOptions } from '../types.js'
 
-import { authJson } from '../utilities/cookies'
+import { authJson } from '../utilities/cookies.js'
 import {
   buildMagicLinkEmail,
   resolveEmailConfig,
   resolveEmailFrom,
-} from '../utilities/emailTemplates'
-import { getClientIdentifier, getClientIp } from '../utilities/getClientIp'
+} from '../utilities/emailTemplates.js'
+import { getClientIdentifier, getClientIp } from '../utilities/getClientIp.js'
 import {
   isLoginAllowedForUser,
   resolveMagicLinkUser,
   resolveRequestLanguage,
-} from '../utilities/loginGuard'
-import { asLoosePayload } from '../utilities/loosePayload'
-import { issuePayloadSession } from '../utilities/nativeSession'
-import { consumeRateLimit, emailReference, rateLimitHeaders } from '../utilities/rateLimiter'
-import { buildMagicLinkUrl } from '../utilities/requestOrigin'
-import { applyResponseFloor } from '../utilities/responseTiming'
-import { hashToken, signMagicLinkToken, verifyMagicLinkToken } from '../utilities/tokens'
-import { sanitizeString, validateEmail, validateToken } from '../utilities/validation'
+} from '../utilities/loginGuard.js'
+import { asLoosePayload } from '../utilities/loosePayload.js'
+import { issuePayloadSession } from '../utilities/nativeSession.js'
+import { consumeRateLimit, emailReference, rateLimitHeaders } from '../utilities/rateLimiter.js'
+import { buildMagicLinkUrl } from '../utilities/requestOrigin.js'
+import { applyResponseFloor } from '../utilities/responseTiming.js'
+import { hashToken, signMagicLinkToken, verifyMagicLinkToken } from '../utilities/tokens.js'
+import { sanitizeString, validateEmail, validateToken } from '../utilities/validation.js'
 
 /**
  * The single response every magic link request receives, regardless of whether

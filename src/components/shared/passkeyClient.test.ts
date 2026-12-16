@@ -6,7 +6,7 @@ import {
   listPasskeys,
   passkeyErrorKey,
   registerPasskey,
-} from './passkeyClient'
+} from './passkeyClient.js'
 
 vi.mock('@simplewebauthn/browser', () => ({
   startAuthentication: vi.fn(),

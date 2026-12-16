@@ -2,13 +2,13 @@ import type { CollectionBeforeOperationHook, CollectionSlug, PayloadRequest } fr
 
 import { APIError, AuthenticationError, Forbidden } from 'payload'
 
-import type { ResolvedAuthPluginOptions } from '../types'
+import type { ResolvedAuthPluginOptions } from '../types.js'
 
-import { isSessionUserForCollection } from '../utilities/access'
-import { getClientIdentifier } from '../utilities/getClientIp'
-import { isLoginAllowedForUser, loadUserForAccessCheck } from '../utilities/loginGuard'
-import { revokeAllPayloadSessions } from '../utilities/nativeSession'
-import { consumeRateLimit } from '../utilities/rateLimiter'
+import { isSessionUserForCollection } from '../utilities/access.js'
+import { getClientIdentifier } from '../utilities/getClientIp.js'
+import { isLoginAllowedForUser, loadUserForAccessCheck } from '../utilities/loginGuard.js'
+import { revokeAllPayloadSessions } from '../utilities/nativeSession.js'
+import { consumeRateLimit } from '../utilities/rateLimiter.js'
 
 /**
  * `beforeOperation` guard on the users collection. It covers the Payload

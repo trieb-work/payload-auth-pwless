@@ -1,6 +1,6 @@
 import type { PayloadRequest } from 'payload'
 
-import type { ResolvedAuthPluginOptions } from '../types'
+import type { ResolvedAuthPluginOptions } from '../types.js'
 
 /**
  * Extracts the origin the client *claims* to be on, from proxy/host headers.

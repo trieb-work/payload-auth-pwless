@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 
-import { createMockPayload } from '../../tests/helpers/mockPayload'
-import { createChallenge } from './webauthnChallenges'
+import { createMockPayload } from '../../tests/helpers/mockPayload.js'
+import { createChallenge } from './webauthnChallenges.js'
 
 describe('createChallenge', () => {
   it('writes to the challenge collection, which denies request-level access', async () => {

@@ -1,6 +1,6 @@
 import type { Field, FieldAccess } from 'payload'
 
-import type { ResolvedAuthPluginOptions } from '../types'
+import type { ResolvedAuthPluginOptions } from '../types.js'
 
 /**
  * Field-level access for the fields only the plugin may write (linked social

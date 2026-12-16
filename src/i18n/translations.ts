@@ -1,4 +1,4 @@
-import type { PluginLanguage } from '../types'
+import type { PluginLanguage } from '../types.js'
 
 /**
  * Admin panel translations, injected into Payload's own i18n configuration

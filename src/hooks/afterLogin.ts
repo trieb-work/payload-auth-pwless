@@ -1,7 +1,7 @@
 import type { CollectionAfterLoginHook } from 'payload'
 
-import { type ClientIpOptions, getClientIp } from '../utilities/getClientIp'
-import { asLoosePayload } from '../utilities/loosePayload'
+import { type ClientIpOptions, getClientIp } from '../utilities/getClientIp.js'
+import { asLoosePayload } from '../utilities/loosePayload.js'
 
 /**
  * Tracks the last login timestamp and IP address on the user document.

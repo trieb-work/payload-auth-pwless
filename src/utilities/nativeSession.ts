@@ -8,10 +8,10 @@ import {
 } from 'payload'
 import { addSessionToUser, generatePayloadCookie } from 'payload/shared'
 
-import type { AccessMethod } from '../types'
+import type { AccessMethod } from '../types.js'
 
-import { markLoginMethod } from '../hooks/accessGuard'
-import { asCollectionSlug } from './collectionSlug'
+import { markLoginMethod } from '../hooks/accessGuard.js'
+import { asCollectionSlug } from './collectionSlug.js'
 
 export interface NativeSessionUser {
   [key: string]: unknown

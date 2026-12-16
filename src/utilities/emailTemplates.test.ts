@@ -1,13 +1,13 @@
 import { describe, expect, it } from 'vitest'
 
-import { resolveOptions } from '../types'
+import { resolveOptions } from '../types.js'
 import {
   buildMagicLinkEmail,
   buildPasskeyAddedEmail,
   resolveEmailBranding,
   resolveEmailConfig,
   resolveEmailFrom,
-} from './emailTemplates'
+} from './emailTemplates.js'
 
 const base = resolveOptions({
   email: {

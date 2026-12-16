@@ -2,7 +2,7 @@ import type { PayloadRequest } from 'payload'
 
 import { generateCookie, parseCookies } from 'payload/shared'
 
-import { CHALLENGE_COOKIE_NAME, challengeCookiePath } from '../types'
+import { CHALLENGE_COOKIE_NAME, challengeCookiePath } from '../types.js'
 
 /**
  * The WebAuthn challenge is bound to the browser that requested it through a

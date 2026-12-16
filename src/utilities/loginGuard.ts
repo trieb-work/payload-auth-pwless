@@ -1,10 +1,10 @@
 import type { Payload, PayloadRequest } from 'payload'
 
-import type { AccessMethod, ResolvedAuthPluginOptions } from '../types'
+import type { AccessMethod, ResolvedAuthPluginOptions } from '../types.js'
 
-import { evaluateAccess } from './access'
-import { asLoosePayload, type LooseDoc } from './loosePayload'
-import { generateUnusablePassword } from './passwords'
+import { evaluateAccess } from './access.js'
+import { asLoosePayload, type LooseDoc } from './loosePayload.js'
+import { generateUnusablePassword } from './passwords.js'
 
 export interface LoginUserLookup {
   /** Why a request was rejected. For logs only — never for the HTTP response. */

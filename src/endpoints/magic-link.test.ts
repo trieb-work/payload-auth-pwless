@@ -7,10 +7,10 @@ import {
   createMockPayload,
   makeRequest,
   type MockPayload,
-} from '../../tests/helpers/mockPayload'
-import { resolveOptions } from '../types'
-import { hashToken } from '../utilities/tokens'
-import { createMagicLinkEndpoints } from './magic-link'
+} from '../../tests/helpers/mockPayload.js'
+import { resolveOptions } from '../types.js'
+import { hashToken } from '../utilities/tokens.js'
+import { createMagicLinkEndpoints } from './magic-link.js'
 
 beforeAll(() => {
   vi.stubEnv('PAYLOAD_SECRET', 'test-secret-for-payload-auth-unit-tests-min-32-chars')

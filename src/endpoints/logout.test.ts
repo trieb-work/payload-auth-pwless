@@ -1,8 +1,8 @@
 import { describe, expect, it } from 'vitest'
 
-import { createMockPayload, makeRequest } from '../../tests/helpers/mockPayload'
-import { resolveOptions } from '../types'
-import { createLogoutEndpoints } from './logout'
+import { createMockPayload, makeRequest } from '../../tests/helpers/mockPayload.js'
+import { resolveOptions } from '../types.js'
+import { createLogoutEndpoints } from './logout.js'
 
 const options = resolveOptions({ serverURL: 'http://localhost:3006' })
 

@@ -1,12 +1,16 @@
 import { jwtVerify } from 'jose'
 import { describe, expect, it, vi } from 'vitest'
 
-import { createMockPayload, makeRequest, type MockPayload } from '../../tests/helpers/mockPayload'
+import {
+  createMockPayload,
+  makeRequest,
+  type MockPayload,
+} from '../../tests/helpers/mockPayload.js'
 import {
   issuePayloadSession,
   revokeAllPayloadSessions,
   revokePayloadSession,
-} from './nativeSession'
+} from './nativeSession.js'
 
 const USER_ID = 'user-1'
 

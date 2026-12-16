@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 
-import { pluginTranslations, pluginTranslationsFor, resolveLanguage } from './translations'
+import { pluginTranslations, pluginTranslationsFor, resolveLanguage } from './translations.js'
 
 type Tree = Record<string, unknown>
 

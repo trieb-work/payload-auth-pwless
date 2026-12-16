@@ -7,9 +7,9 @@ import { readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 
-import { authPlugin } from '../plugin'
-import { builtInEnglish, toPayloadKey } from './toPayloadKey'
-import { pluginTranslations } from './translations'
+import { authPlugin } from '../plugin.js'
+import { builtInEnglish, toPayloadKey } from './toPayloadKey.js'
+import { pluginTranslations } from './translations.js'
 
 type Tree = Record<string, unknown>
 

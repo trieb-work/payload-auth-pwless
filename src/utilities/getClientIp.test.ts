@@ -2,7 +2,7 @@ import type { PayloadRequest } from 'payload'
 
 import { describe, expect, it } from 'vitest'
 
-import { getClientIdentifier, getClientIp, UNKNOWN_CLIENT_IDENTIFIER } from './getClientIp'
+import { getClientIdentifier, getClientIp, UNKNOWN_CLIENT_IDENTIFIER } from './getClientIp.js'
 
 function mockRequest(headers: Record<string, string> = {}): PayloadRequest {
   const headersObj = new Headers(headers)

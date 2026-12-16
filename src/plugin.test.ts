@@ -2,9 +2,9 @@ import type { CollectionConfig, Config } from 'payload'
 
 import { describe, expect, it, vi } from 'vitest'
 
-import { createMockPayload } from '../tests/helpers/mockPayload'
-import { pluginTranslations } from './i18n/translations'
-import { authPlugin } from './plugin'
+import { createMockPayload } from '../tests/helpers/mockPayload.js'
+import { pluginTranslations } from './i18n/translations.js'
+import { authPlugin } from './plugin.js'
 
 function incomingConfig(usersAuth: Record<string, unknown> = { auth: true }): Config {
   return {

@@ -2,9 +2,9 @@ import type { PayloadRequest } from 'payload'
 
 import { describe, expect, it } from 'vitest'
 
-import { createMockPayload, makeRequest } from '../../tests/helpers/mockPayload'
-import { resolveOptions } from '../types'
-import { findUserByEmail, resolveMagicLinkUser, resolveRequestLanguage } from './loginGuard'
+import { createMockPayload, makeRequest } from '../../tests/helpers/mockPayload.js'
+import { resolveOptions } from '../types.js'
+import { findUserByEmail, resolveMagicLinkUser, resolveRequestLanguage } from './loginGuard.js'
 
 function makeReq(args: { acceptLanguage?: string; language?: string }): PayloadRequest {
   return {

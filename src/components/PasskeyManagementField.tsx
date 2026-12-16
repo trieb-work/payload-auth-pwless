@@ -25,13 +25,13 @@ import {
   registerPasskey,
   renamePasskey,
   supportsPasskeys,
-} from './shared/passkeyClient'
+} from './shared/passkeyClient.js'
 import {
   classifyPasskeyLoadError,
   type PasskeyLoadFailure,
   passkeyLoadMessage,
-} from './shared/passkeyLoadState'
-import { usePluginT } from './shared/usePluginT'
+} from './shared/passkeyLoadState.js'
+import { usePluginT } from './shared/usePluginT.js'
 
 function formatDate(dateString: null | string | undefined, fallback: string): string {
   if (!dateString) {

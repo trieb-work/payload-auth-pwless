@@ -9,7 +9,7 @@
 import { Link, useConfig } from '@payloadcms/ui'
 import React from 'react'
 
-import { usePluginT } from './shared/usePluginT'
+import { usePluginT } from './shared/usePluginT.js'
 
 export interface PasswordLoginDisabledViewProps {
   /**

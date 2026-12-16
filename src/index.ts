@@ -21,12 +21,12 @@
  * })
  * ```
  */
-export { buildAuthRateLimitsCollection } from './collections/AuthRateLimits'
-export { buildMagicLinkTokensCollection } from './collections/MagicLinkTokens'
-export { buildWebAuthnChallengesCollection } from './collections/WebAuthnChallenges'
-export { buildWebAuthnCredentialsCollection } from './collections/WebAuthnCredentials'
-export { pluginTranslations, pluginTranslationsFor, resolveLanguage } from './i18n/translations'
-export { authPlugin } from './plugin'
+export { buildAuthRateLimitsCollection } from './collections/AuthRateLimits.js'
+export { buildMagicLinkTokensCollection } from './collections/MagicLinkTokens.js'
+export { buildWebAuthnChallengesCollection } from './collections/WebAuthnChallenges.js'
+export { buildWebAuthnCredentialsCollection } from './collections/WebAuthnCredentials.js'
+export { pluginTranslations, pluginTranslationsFor, resolveLanguage } from './i18n/translations.js'
+export { authPlugin } from './plugin.js'
 export {
   CHALLENGE_COOKIE_NAME,
   challengeCookiePath,
@@ -47,7 +47,7 @@ export {
   normalizeOrigin,
   normalizeOrigins,
   resolveOptions,
-} from './types'
+} from './types.js'
 export type {
   AccessCheckArgs,
   AccessConfig,
@@ -77,7 +77,7 @@ export type {
   SocialAccount,
   TokenConfig,
   WebAuthnConfig,
-} from './types'
+} from './types.js'
 export {
   DEFAULT_ROLE_DOCUMENT_KEYS,
   evaluateAccess,
@@ -85,22 +85,22 @@ export {
   hasAccessRule,
   isEmailDomainAllowed,
   resolveUserRoles,
-} from './utilities/access'
-export { cleanupExpiredAuthRecords } from './utilities/cleanupAuthRecords'
-export type { EmailCopy, EmailTexts } from './utilities/emailMessages'
-export { magicLinkCopy, passkeyAddedCopy } from './utilities/emailMessages'
+} from './utilities/access.js'
+export { cleanupExpiredAuthRecords } from './utilities/cleanupAuthRecords.js'
+export type { EmailCopy, EmailTexts } from './utilities/emailMessages.js'
+export { magicLinkCopy, passkeyAddedCopy } from './utilities/emailMessages.js'
 export {
   buildMagicLinkEmail,
   buildPasskeyAddedEmail,
   resolveEmailBranding,
   resolveEmailConfig,
   resolveEmailFrom,
-} from './utilities/emailTemplates'
-export { getClientIdentifier, getClientIp } from './utilities/getClientIp'
-export { resolveRequestLanguage } from './utilities/loginGuard'
+} from './utilities/emailTemplates.js'
+export { getClientIdentifier, getClientIp } from './utilities/getClientIp.js'
+export { resolveRequestLanguage } from './utilities/loginGuard.js'
 export {
   issuePayloadSession,
   revokeAllPayloadSessions,
   revokePayloadSession,
-} from './utilities/nativeSession'
-export { generateUnusablePassword } from './utilities/passwords'
+} from './utilities/nativeSession.js'
+export { generateUnusablePassword } from './utilities/passwords.js'

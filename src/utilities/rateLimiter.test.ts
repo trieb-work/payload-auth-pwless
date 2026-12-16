@@ -1,13 +1,13 @@
 import { createHash } from 'crypto'
 import { describe, expect, it, vi } from 'vitest'
 
-import { createMockPayload, type MockPayload } from '../../tests/helpers/mockPayload'
+import { createMockPayload, type MockPayload } from '../../tests/helpers/mockPayload.js'
 import {
   consumeRateLimit,
   emailReference,
   hashRateLimitKey,
   rateLimitIdentifier,
-} from './rateLimiter'
+} from './rateLimiter.js'
 
 const COLLECTION = 'auth-rate-limits'
 

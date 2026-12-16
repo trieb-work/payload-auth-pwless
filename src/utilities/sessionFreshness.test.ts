@@ -2,8 +2,8 @@ import type { PayloadRequest } from 'payload'
 
 import { describe, expect, it } from 'vitest'
 
-import { createMockPayload } from '../../tests/helpers/mockPayload'
-import { checkSessionFreshness, sessionAgeSeconds } from './sessionFreshness'
+import { createMockPayload } from '../../tests/helpers/mockPayload.js'
+import { checkSessionFreshness, sessionAgeSeconds } from './sessionFreshness.js'
 
 function request(payload: unknown, sid?: string): PayloadRequest {
   return {

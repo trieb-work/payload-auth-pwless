@@ -1,8 +1,8 @@
 import type { PayloadRequest } from 'payload'
 
-import type { ResolvedAuthPluginOptions } from '../types'
+import type { ResolvedAuthPluginOptions } from '../types.js'
 
-import { getRequestOrigin } from './requestOrigin'
+import { getRequestOrigin } from './requestOrigin.js'
 
 export interface ResolvedWebAuthnRP {
   /** Origin passed to `verify*Response({ expectedOrigin })`. */

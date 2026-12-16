@@ -2,7 +2,7 @@
 
 import { useTranslation } from '@payloadcms/ui'
 
-import { builtInEnglish, toPayloadKey } from '../../i18n/toPayloadKey'
+import { builtInEnglish, toPayloadKey } from '../../i18n/toPayloadKey.js'
 
 /**
  * Thin wrapper around Payload's translation function.

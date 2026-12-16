@@ -16,7 +16,7 @@ import {
   DEFAULT_API_BASE,
   guessDeviceName,
   registerPasskey,
-} from './shared/passkeyClient'
+} from './shared/passkeyClient.js'
 
 type LoginStep = 'add-passkey' | 'email' | 'magic-link-sent' | 'onboarding' | 'success'
 

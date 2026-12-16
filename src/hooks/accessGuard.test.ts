@@ -2,9 +2,9 @@ import type { PayloadRequest } from 'payload'
 
 import { describe, expect, it, vi } from 'vitest'
 
-import { createMockPayload, makeRequest } from '../../tests/helpers/mockPayload'
-import { resolveOptions } from '../types'
-import { createBeforeLoginAccessGuard, detectAccessMethod, markLoginMethod } from './accessGuard'
+import { createMockPayload, makeRequest } from '../../tests/helpers/mockPayload.js'
+import { resolveOptions } from '../types.js'
+import { createBeforeLoginAccessGuard, detectAccessMethod, markLoginMethod } from './accessGuard.js'
 
 function guardArgs(args: {
   context?: Record<string, unknown>

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 
-import { classifyPasskeyLoadError, passkeyLoadMessage } from './passkeyLoadState'
+import { classifyPasskeyLoadError, passkeyLoadMessage } from './passkeyLoadState.js'
 
 describe('classifyPasskeyLoadError', () => {
   it('treats 403 as forbidden', () => {

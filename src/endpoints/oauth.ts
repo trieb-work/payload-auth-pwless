@@ -2,21 +2,21 @@ import type { Endpoint, PayloadRequest } from 'payload'
 
 import { createHash, randomBytes, timingSafeEqual } from 'crypto'
 
-import type { MagicLinkAllowUserArgs, ResolvedAuthPluginOptions } from '../types'
+import type { MagicLinkAllowUserArgs, ResolvedAuthPluginOptions } from '../types.js'
 
-import { evaluateAccess } from '../utilities/access'
-import { authJson, getRequestCookie } from '../utilities/cookies'
-import { getClientIp } from '../utilities/getClientIp'
-import { asLoosePayload } from '../utilities/loosePayload'
-import { issuePayloadSession } from '../utilities/nativeSession'
-import { generateUnusablePassword } from '../utilities/passwords'
-import { emailReference } from '../utilities/rateLimiter'
+import { evaluateAccess } from '../utilities/access.js'
+import { authJson, getRequestCookie } from '../utilities/cookies.js'
+import { getClientIp } from '../utilities/getClientIp.js'
+import { asLoosePayload } from '../utilities/loosePayload.js'
+import { issuePayloadSession } from '../utilities/nativeSession.js'
+import { generateUnusablePassword } from '../utilities/passwords.js'
+import { emailReference } from '../utilities/rateLimiter.js'
 import {
   getOnboardingPath,
   isSafeRedirectPath,
   resolveTrustedOrigin,
-} from '../utilities/requestOrigin'
-import { generateOAuthNonce, signOAuthState, verifyOAuthState } from '../utilities/tokens'
+} from '../utilities/requestOrigin.js'
+import { generateOAuthNonce, signOAuthState, verifyOAuthState } from '../utilities/tokens.js'
 
 /** Cookie that binds an OAuth `state` to the browser that started the flow. */
 const OAUTH_STATE_COOKIE = 'payload-auth-oauth-state'
