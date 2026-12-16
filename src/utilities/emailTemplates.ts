@@ -345,16 +345,24 @@ export async function buildMagicLinkEmail(
   const language = branding.locale ?? args.language
   const validityMinutes = Math.max(1, Math.round(options.tokens.magicLinkValidity / 60))
 
+  const defaultCopy = magicLinkCopy({
+    language,
+    productName: branding.productName,
+    recipientName: args.recipientName,
+    validityMinutes,
+  })
+
   const copy = applyEmailTextOverrides({
     config,
     language,
     template: 'magicLink',
-    texts: magicLinkCopy({
-      language,
-      productName: branding.productName,
-      recipientName: args.recipientName,
-      validityMinutes,
-    }),
+    // A static `email.subject` is the language-agnostic base: a per-language
+    // `email.messages.<lang>.subject` and `email.translate` still replace it.
+    texts: {
+      ...defaultCopy,
+      subject:
+        typeof config.subject === 'string' && config.subject ? config.subject : defaultCopy.subject,
+    },
     variables: {
       productName: branding.productName,
       recipientName: args.recipientName,
@@ -373,9 +381,7 @@ export async function buildMagicLinkEmail(
     : buildDefaultMagicLinkEmail({ branding, copy, url: args.url })
 
   const subject =
-    typeof config.subject === 'function' ?
-      config.subject({ context: args.context })
-    : config.subject || copy.subject
+    typeof config.subject === 'function' ? config.subject({ context: args.context }) : copy.subject
 
   return {
     html,
