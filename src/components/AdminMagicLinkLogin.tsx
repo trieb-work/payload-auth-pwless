@@ -17,9 +17,9 @@ import { useRouter, useSearchParams } from 'next/navigation'
 import React, { useEffect, useRef, useState } from 'react'
 
 import {
-  ApiError,
   authenticateWithPasskey,
   DEFAULT_API_BASE,
+  isNetworkError,
   passkeyErrorKey,
   supportsConditionalUI,
 } from './shared/passkeyClient.js'
@@ -238,7 +238,7 @@ export function AdminMagicLinkLogin(props: AdminMagicLinkLoginProps) {
     } catch (err) {
       formSubmitted.current = false
       setError(
-        err instanceof ApiError && err.status === 0 ? t('payloadAuthPlugin:errors.clientError')
+        isNetworkError(err) ? t('payloadAuthPlugin:errors.clientError')
         : err instanceof Error && err.message ? err.message
         : t('payloadAuthPlugin:errors.generic'),
       )
