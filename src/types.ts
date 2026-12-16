@@ -494,6 +494,16 @@ export interface OAuthConfig {
   /**
    * Guard executed before an OAuth login completes. Return `false` to deny
    * the login. Runs in addition to `access.allowedRoles` / `allowedDomains`.
+   *
+   * For an auto-created account this guard runs **twice**: first with a
+   * prospective user (`{ email }`, no `id`) before the account exists, then
+   * again with the created user (which has an `id`) before a session is issued.
+   * Tell the calls apart by checking for `user.id`. For existing users it runs
+   * once with the stored user.
+   *
+   * The guard must be side-effect free (no writes, no notifications, no
+   * counters): it can be invoked more than once per login, and for a login
+   * that is subsequently denied.
    */
   allowUser?: (args: MagicLinkAllowUserArgs) => boolean | Promise<boolean>
   /** Application context assigned to users created via OAuth. */
