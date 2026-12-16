@@ -86,10 +86,15 @@ function isFirstRegisterRequest(req: PayloadRequest, options: ResolvedAuthPlugin
   try {
     const pathname = new URL(req.url ?? '', 'http://localhost').pathname
 
-    return pathname.endsWith(`/${options.usersSlug}/first-register`)
+    return stripTrailingSlash(pathname).endsWith(`/${options.usersSlug}/first-register`)
   } catch {
     return false
   }
+}
+
+/** Drops trailing slashes, which Next adds with `trailingSlash: true`. */
+function stripTrailingSlash(pathname: string): string {
+  return pathname.replace(/\/+$/, '')
 }
 
 /**
@@ -99,9 +104,15 @@ function isFirstRegisterRequest(req: PayloadRequest, options: ResolvedAuthPlugin
  * without transactions the account would survive the rejected follow-up login,
  * so refuse the create itself.
  *
- * Only an anonymous create on the GraphQL endpoint of an empty users
- * collection is matched. The plugin's own flows (magic link, OAuth) never run
- * through GraphQL, and a signed-in user creating accounts is unaffected.
+ * Only an anonymous create inside a GraphQL request against an empty users
+ * collection is matched. That includes any other anonymous create in a GraphQL
+ * request (e.g. a custom mutation) while password login is off. The plugin's
+ * own flows (magic link, OAuth) never run through GraphQL, and a signed-in user
+ * creating accounts is unaffected.
+ *
+ * A GraphQL request is recognised by `req.payloadAPI === 'GraphQL'` (set by
+ * Payload's GraphQL handler), falling back to the request path ending in the
+ * GraphQL route so a Next `basePath` or `trailingSlash` cannot bypass it.
  */
 async function isGraphQLFirstUserCreate(
   req: PayloadRequest,
@@ -111,15 +122,7 @@ async function isGraphQLFirstUserCreate(
     return false
   }
 
-  try {
-    const routes = req.payload.config?.routes
-    const graphQLPath = `${routes?.api ?? '/api'}${routes?.graphQL ?? '/graphql'}`
-    const pathname = new URL(req.url ?? '', 'http://localhost').pathname
-
-    if (pathname !== graphQLPath) {
-      return false
-    }
-  } catch {
+  if (req.payloadAPI !== 'GraphQL' && !isGraphQLPath(req)) {
     return false
   }
 
@@ -130,6 +133,18 @@ async function isGraphQLFirstUserCreate(
   })
 
   return totalDocs === 0
+}
+
+function isGraphQLPath(req: PayloadRequest): boolean {
+  try {
+    const routes = req.payload.config?.routes
+    const graphQLPath = `${routes?.api ?? '/api'}${routes?.graphQL ?? '/graphql'}`
+    const pathname = stripTrailingSlash(new URL(req.url ?? '', 'http://localhost').pathname)
+
+    return pathname.endsWith(graphQLPath)
+  } catch {
+    return false
+  }
 }
 
 async function enforcePasswordResetLimits(args: {
