@@ -57,9 +57,43 @@ function providerLabel(provider: string): string {
       return 'Facebook'
     case 'google':
       return 'Google'
+    case 'microsoft':
+      return 'Microsoft'
     default:
       return provider.charAt(0).toUpperCase() + provider.slice(1)
   }
+}
+
+/**
+ * Microsoft's official four-square logo (Microsoft Learn: "Sign in with
+ * Microsoft branding guidelines", asset `ms-symbollockup_mssymbol_19.svg`).
+ * Unaltered, as the guidelines require.
+ */
+function MicrosoftLogo() {
+  return (
+    <svg
+      aria-hidden="true"
+      data-testid="microsoft-logo"
+      height="21"
+      viewBox="0 0 21 21"
+      width="21"
+      xmlns="http://www.w3.org/2000/svg"
+    >
+      <rect fill="#f25022" height="9" width="9" x="1" y="1" />
+      <rect fill="#00a4ef" height="9" width="9" x="1" y="11" />
+      <rect fill="#7fba00" height="9" width="9" x="11" y="1" />
+      <rect fill="#ffb900" height="9" width="9" x="11" y="11" />
+    </svg>
+  )
+}
+
+/**
+ * Per-provider button content. Providers without an entry render their plain
+ * name; Microsoft's branding guidelines require its logo and a "Sign in with"
+ * label.
+ */
+const PROVIDER_BUTTONS: Record<string, { labelKey: string; Logo: () => React.JSX.Element }> = {
+  microsoft: { labelKey: 'payloadAuthPlugin:oauth.signInWithMicrosoft', Logo: MicrosoftLogo },
 }
 
 export function AdminLoginButtons(props: AdminLoginButtonsProps) {
@@ -139,23 +173,35 @@ export function AdminLoginButtons(props: AdminLoginButtonsProps) {
             : t('payloadAuthPlugin:passkey.loginButton')}
           </button>
         )}
-        {oauthProviders.map((provider) => (
-          <a
-            className="btn btn--style-secondary btn--size-medium"
-            data-testid={`admin-oauth-${provider}`}
-            href={oauthHref(provider)}
-            key={provider}
-            style={{
-              cursor: 'pointer',
-              display: 'block',
-              textAlign: 'center',
-              textDecoration: 'none',
-              width: '100%',
-            }}
-          >
-            {providerLabel(provider)}
-          </a>
-        ))}
+        {oauthProviders.map((provider) => {
+          const branded = PROVIDER_BUTTONS[provider]
+
+          return (
+            <a
+              className="btn btn--style-secondary btn--size-medium"
+              data-testid={`admin-oauth-${provider}`}
+              href={oauthHref(provider)}
+              key={provider}
+              style={{
+                alignItems: 'center',
+                cursor: 'pointer',
+                display: 'flex',
+                gap: '0.5rem',
+                justifyContent: 'center',
+                textAlign: 'center',
+                textDecoration: 'none',
+                width: '100%',
+              }}
+            >
+              {branded ?
+                <>
+                  <branded.Logo />
+                  {t(branded.labelKey)}
+                </>
+              : providerLabel(provider)}
+            </a>
+          )
+        })}
       </div>
     </div>
   )

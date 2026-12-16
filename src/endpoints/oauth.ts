@@ -4,10 +4,18 @@ import { createHash, randomBytes, timingSafeEqual } from 'crypto'
 
 import type { MagicLinkAllowUserArgs, ResolvedAuthPluginOptions } from '../types.js'
 
+import { resolveMicrosoftCredentials } from '../types.js'
 import { evaluateAccess } from '../utilities/access.js'
 import { authJson, getRequestCookie } from '../utilities/cookies.js'
 import { getClientIp } from '../utilities/getClientIp.js'
 import { asLoosePayload } from '../utilities/loosePayload.js'
+import {
+  deriveOidcNonce,
+  microsoftAuthorizationUrl,
+  MicrosoftGuestNotAllowedError,
+  microsoftTokenUrl,
+  verifyMicrosoftIdToken,
+} from '../utilities/microsoftIdToken.js'
 import { issuePayloadSession } from '../utilities/nativeSession.js'
 import { generateUnusablePassword } from '../utilities/passwords.js'
 import { emailReference } from '../utilities/rateLimiter.js'
@@ -63,14 +71,21 @@ function redirectResponse(location: string, cookies: string[] = []): Response {
  * OAuth provider configuration.
  */
 interface OAuthProviderConfig {
+  /** Microsoft: accept B2B guest accounts. */
+  allowGuests?: boolean
   authorizationUrl: string
   clientId: string
   clientSecret: string
+  /**
+   * Set for OpenID Connect providers whose identity comes from the validated ID
+   * token of the token response instead of a user-info request.
+   */
+  oidcTenantId?: string
   scopes: string[]
   /** Whether the provider returns a verifiable `email_verified` claim. */
   supportsPKCE: boolean
   tokenUrl: string
-  userInfoUrl: string
+  userInfoUrl?: string
 }
 
 /**
@@ -121,13 +136,52 @@ function getProviderConfig(
         userInfoUrl: 'https://www.googleapis.com/oauth2/v3/userinfo',
       }
     }
+    case 'microsoft': {
+      const credentials = resolveMicrosoftCredentials(options.oauth)
+      if (!credentials?.tenantId) {
+        return null
+      }
+      return {
+        allowGuests: credentials.allowGuests === true,
+        authorizationUrl: microsoftAuthorizationUrl(credentials.tenantId),
+        clientId: credentials.clientId,
+        clientSecret: credentials.clientSecret,
+        oidcTenantId: credentials.tenantId,
+        scopes: ['openid', 'profile', 'email'],
+        supportsPKCE: true,
+        tokenUrl: microsoftTokenUrl(credentials.tenantId),
+      }
+    }
     default:
       return null
   }
 }
 
+/**
+ * Whether a verified provider email may link to an existing account: the
+ * provider's own `linkByEmail` wins over the global `oauth.linkByEmail`.
+ *
+ * Microsoft fails closed: its `email` claim is documented as mutable and
+ * admin-settable, so only an explicit `providers.microsoft.linkByEmail: true`
+ * enables linking there. The global flag (typically opted into for Google's
+ * `email_verified`) does not apply to it.
+ */
+function linkByEmailEnabled(provider: string, options: ResolvedAuthPluginOptions): boolean {
+  const providers = options.oauth.providers as
+    Record<string, { linkByEmail?: boolean } | undefined> | undefined
+  const perProvider = providers?.[provider]?.linkByEmail
+
+  if (provider === 'microsoft') {
+    return perProvider === true
+  }
+
+  return perProvider ?? options.oauth.linkByEmail
+}
+
 interface OAuthProfile {
-  email: string
+  /** Names of relevant claims that were present (diagnostics, no values). */
+  claimPresence?: Record<string, boolean>
+  email?: string
   /**
    * Whether the provider *verified* the address. Only a verified address may be
    * used to link a social identity to an existing account.
@@ -145,6 +199,10 @@ async function fetchOAuthProfile(
   accessToken: string,
   config: OAuthProviderConfig,
 ): Promise<OAuthProfile> {
+  if (!config.userInfoUrl) {
+    throw new Error(`Provider ${provider} has no user info endpoint`)
+  }
+
   const response = await fetch(config.userInfoUrl, {
     headers: { Authorization: `Bearer ${accessToken}` },
   })
@@ -184,6 +242,9 @@ function createPkcePair(): { challenge: string; verifier: string } {
   const challenge = createHash('sha256').update(verifier).digest('base64url')
   return { challenge, verifier }
 }
+
+/** Plugin configurations that already got the "guests undetectable" warning. */
+const guestDetectionWarned = new WeakSet<object>()
 
 /**
  * Creates the OAuth endpoints:
@@ -279,6 +340,12 @@ export function createOAuthEndpoints(options: ResolvedAuthPluginOptions): Endpoi
         if (pkce) {
           params.set('code_challenge', pkce.challenge)
           params.set('code_challenge_method', 'S256')
+        }
+
+        if (config.oidcTenantId) {
+          // OpenID Connect: the ID token must echo this nonce.
+          params.set('nonce', deriveOidcNonce(nonce))
+          params.set('response_mode', 'query')
         }
 
         // Built by hand instead of `Response.redirect` because a constructed
@@ -389,24 +456,58 @@ export function createOAuthEndpoints(options: ResolvedAuthPluginOptions): Endpoi
           }
 
           const tokenData = await tokenResponse.json()
-          const accessToken = tokenData.access_token
 
-          if (typeof accessToken !== 'string' || !accessToken) {
-            throw new Error('Token exchange returned no access token')
+          let profile: OAuthProfile
+
+          if (config.oidcTenantId) {
+            // The identity comes from the ID token that the token endpoint
+            // returned over TLS; it is still fully validated (signature, iss,
+            // aud, tid, exp/nbf, nonce). No access token is used.
+            if (typeof tokenData.id_token !== 'string' || !tokenData.id_token) {
+              throw new Error('Token exchange returned no ID token')
+            }
+
+            const identity = await verifyMicrosoftIdToken({
+              allowGuests: config.allowGuests,
+              clientId: config.clientId,
+              expectedNonce: deriveOidcNonce(stateData.nonce ?? ''),
+              idToken: tokenData.id_token,
+              tenantId: config.oidcTenantId,
+            })
+
+            if (identity.guestDetection === 'undetermined' && !config.allowGuests) {
+              if (!guestDetectionWarned.has(options)) {
+                guestDetectionWarned.add(options)
+                payload.logger.warn(
+                  { provider },
+                  'Microsoft ID token carries neither the "acct" nor the "idp" claim: B2B guests cannot be told apart from tenant members and are NOT rejected. Add the optional claim "acct" to the ID token in the app registration (Token configuration) to enable guest rejection.',
+                )
+              }
+            }
+
+            profile = {
+              name: identity.name,
+              claimPresence: { ...identity.claimPresence },
+              email: identity.email,
+              emailVerified: identity.emailVerified,
+              providerId: identity.providerId,
+            }
+          } else {
+            const accessToken = tokenData.access_token
+
+            if (typeof accessToken !== 'string' || !accessToken) {
+              throw new Error('Token exchange returned no access token')
+            }
+
+            profile = await fetchOAuthProfile(provider, accessToken, config)
           }
 
-          const profile = await fetchOAuthProfile(provider, accessToken, config)
-
-          if (typeof profile.email !== 'string' || !profile.email) {
-            payload.logger.warn({ provider }, 'OAuth profile without email rejected')
-            return failureRedirect(req, 'email_missing')
-          }
-
-          const normalizedEmail = profile.email.toLowerCase().trim()
-          const emailRef = emailReference(payload.secret, normalizedEmail)
+          const profileEmail =
+            typeof profile.email === 'string' && profile.email ? profile.email : undefined
 
           // Match an already linked social identity first. This is the only
-          // match that is safe for an unverified email.
+          // match that is safe for an unverified email, and it does not need an
+          // email at all (a Microsoft member may have no `email` claim).
           const bySocial = await asLoosePayload(payload).find({
             collection: options.usersSlug,
             depth: 1,
@@ -417,13 +518,53 @@ export function createOAuthEndpoints(options: ResolvedAuthPluginOptions): Endpoi
             },
           })
 
+          // For an already linked identity the stored address feeds the access
+          // rules unless the provider verified its address: an unverified
+          // provider email (e.g. Microsoft `email` without `xms_edov`) is
+          // mutable and must not change what the access rules see.
+          const linkedEmail = bySocial.docs[0]?.email
+          const storedEmail =
+            typeof linkedEmail === 'string' && linkedEmail ? linkedEmail : undefined
+          const resolvedEmail =
+            bySocial.docs[0] ?
+              profile.emailVerified && profileEmail ?
+                profileEmail
+              : storedEmail
+            : profileEmail
+
+          if (!resolvedEmail) {
+            if (bySocial.docs[0] && profileEmail) {
+              // The identity is linked, but the local account has no stored
+              // address and the provider's address is unverified, so it must
+              // not feed the access rules. Not a missing claim.
+              payload.logger.warn(
+                {
+                  claims: profile.claimPresence,
+                  provider,
+                  reason: 'linked_user_without_stored_email_and_unverified_provider_email',
+                  userId: String(bySocial.docs[0].id),
+                },
+                'OAuth login rejected: the linked account has no stored email and the provider email is unverified',
+              )
+            } else {
+              payload.logger.warn(
+                { claims: profile.claimPresence, provider, reason: 'provider_email_missing' },
+                'OAuth profile without email rejected',
+              )
+            }
+            return failureRedirect(req, 'email_missing')
+          }
+
+          const normalizedEmail = resolvedEmail.toLowerCase().trim()
+          const emailRef = emailReference(payload.secret, normalizedEmail)
+
           let user = bySocial.docs[0]
           // Set when the login matched an existing account only by its email
           // address; the provider identity is attached to it *after* the access
           // rules accepted the login (see below).
           let linkIdentity = false
 
-          if (!user && profile.emailVerified) {
+          if (!user && profile.emailVerified && profileEmail) {
             const byEmail = await asLoosePayload(payload).find({
               collection: options.usersSlug,
               depth: 1,
@@ -436,10 +577,10 @@ export function createOAuthEndpoints(options: ResolvedAuthPluginOptions): Endpoi
             if (candidate) {
               // Linking on a provider-verified email is an account takeover
               // vector (recycled addresses, workspace domains), so it is opt-in.
-              if (!options.oauth.linkByEmail) {
+              if (!linkByEmailEnabled(provider, options)) {
                 payload.logger.warn(
                   { emailRef, provider, userId: String(candidate.id) },
-                  'OAuth login rejected: an account with this email exists but is not linked to this provider (oauth.linkByEmail is off)',
+                  'OAuth login rejected: an account with this email exists but is not linked to this provider (linkByEmail is off for this provider)',
                 )
                 return failureRedirect(req, 'not_allowed')
               }
@@ -461,7 +602,7 @@ export function createOAuthEndpoints(options: ResolvedAuthPluginOptions): Endpoi
             // that is already linked to that provider identity.
             if (!profile.emailVerified) {
               payload.logger.warn(
-                { emailRef, provider },
+                { claims: profile.claimPresence, emailRef, provider },
                 'OAuth auto-create rejected: provider email is not verified',
               )
               return failureRedirect(req, 'email_unverified')
@@ -644,6 +785,14 @@ export function createOAuthEndpoints(options: ResolvedAuthPluginOptions): Endpoi
 
           return new Response(null, { headers, status: 302 })
         } catch (error) {
+          if (error instanceof MicrosoftGuestNotAllowedError) {
+            payload.logger.warn(
+              { detectedBy: error.detectedBy, provider },
+              'OAuth login rejected: B2B guest account (set allowGuests to accept guests)',
+            )
+            return failureRedirect(req, 'guest_not_allowed')
+          }
+
           payload.logger.error({ err: error, provider }, 'OAuth callback failed')
           return failureRedirect(req, 'oauth_failed')
         }

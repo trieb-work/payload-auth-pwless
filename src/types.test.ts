@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 
 import {
   DEFAULT_ACCESS_TOKEN_LIFETIME,
@@ -10,6 +10,7 @@ import {
   DEFAULT_RATE_LIMITS_COLLECTION_SLUG,
   DEFAULT_WEBAUTHN_COLLECTION_SLUG,
   resolveConfiguredOAuthProviders,
+  resolveMicrosoftCredentials,
   resolveOptions,
 } from './types.js'
 
@@ -251,5 +252,112 @@ describe('resolveConfiguredOAuthProviders', () => {
         providers: { google: { clientId: 'id', clientSecret: 'secret' } },
       }),
     ).toEqual(['google'])
+  })
+})
+
+describe('Microsoft provider configuration', () => {
+  const TENANT = '11111111-2222-3333-4444-555555555555'
+  const keys = [
+    'MICROSOFT_OAUTH_CLIENT_ID',
+    'MICROSOFT_OAUTH_CLIENT_SECRET',
+    'MICROSOFT_OAUTH_TENANT_ID',
+  ] as const
+  const previous: Record<string, string | undefined> = {}
+
+  beforeEach(() => {
+    for (const key of keys) {
+      previous[key] = process.env[key]
+      delete process.env[key]
+    }
+  })
+
+  afterEach(() => {
+    for (const key of keys) {
+      if (previous[key] === undefined) {
+        delete process.env[key]
+      } else {
+        process.env[key] = previous[key]
+      }
+    }
+  })
+
+  it('is not configured without client credentials', () => {
+    expect(resolveMicrosoftCredentials({})).toBeNull()
+    expect(resolveConfiguredOAuthProviders({})).not.toContain('microsoft')
+  })
+
+  it('resolves credentials from plugin options', () => {
+    expect(
+      resolveMicrosoftCredentials({
+        providers: { microsoft: { clientId: 'id', clientSecret: 'secret', tenantId: TENANT } },
+      }),
+    ).toMatchObject({ clientId: 'id', clientSecret: 'secret', tenantId: TENANT })
+  })
+
+  it('falls back to the MICROSOFT_OAUTH_* env vars', () => {
+    process.env.MICROSOFT_OAUTH_CLIENT_ID = 'env-id'
+    process.env.MICROSOFT_OAUTH_CLIENT_SECRET = 'env-secret'
+    process.env.MICROSOFT_OAUTH_TENANT_ID = 'example.onmicrosoft.com'
+
+    expect(resolveMicrosoftCredentials(undefined)).toMatchObject({
+      clientId: 'env-id',
+      clientSecret: 'env-secret',
+      tenantId: 'example.onmicrosoft.com',
+    })
+    expect(resolveConfiguredOAuthProviders(undefined)).toContain('microsoft')
+  })
+
+  it.each(['common', 'organizations', 'consumers', 'Common'])(
+    'rejects the multi-tenant alias %s',
+    (tenantId) => {
+      expect(() =>
+        resolveMicrosoftCredentials({
+          providers: { microsoft: { clientId: 'id', clientSecret: 'secret', tenantId } },
+        }),
+      ).toThrow(/not allowed/)
+    },
+  )
+
+  it('rejects a missing or malformed tenant', () => {
+    const base = { clientId: 'id', clientSecret: 'secret' }
+    expect(() => resolveMicrosoftCredentials({ providers: { microsoft: base } })).toThrow(/tenant/)
+    for (const tenantId of ['not a tenant', 'evil.com/../x', 'a?b=c', 'localhost']) {
+      expect(() =>
+        resolveMicrosoftCredentials({ providers: { microsoft: { ...base, tenantId } } }),
+      ).toThrow()
+    }
+  })
+
+  it('fails resolveOptions at startup for an unsafe tenant when OAuth is enabled', () => {
+    expect(() =>
+      resolveOptions({
+        enableOAuth: true,
+        oauth: {
+          providers: {
+            microsoft: { clientId: 'id', clientSecret: 'secret', tenantId: 'common' },
+          },
+        },
+        serverURL: 'https://example.com',
+      }),
+    ).toThrow(/not allowed/)
+  })
+
+  it('shows the Microsoft button by default only when configured, and honours adminUI.oauthProviders', () => {
+    const oauth = {
+      providers: { microsoft: { clientId: 'id', clientSecret: 'secret', tenantId: TENANT } },
+    }
+
+    expect(
+      resolveOptions({ enableOAuth: true, oauth, serverURL: 'https://example.com' }).adminUI
+        .oauthProviders,
+    ).toEqual(['microsoft'])
+    expect(
+      resolveOptions({
+        adminUI: { oauthProviders: [] },
+        enableOAuth: true,
+        oauth,
+        serverURL: 'https://example.com',
+      }).adminUI.oauthProviders,
+    ).toEqual([])
   })
 })

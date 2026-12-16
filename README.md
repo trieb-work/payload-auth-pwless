@@ -67,8 +67,8 @@ not supported, and the package manager warns about the peer range.
   plugin only joins the languages your app already configured (it never adds
   `de`/`en` to an app that did not ask for them), and every string stays
   overridable per app.
-- **Optional OAuth** (Google, Facebook) with PKCE, a browser-bound `state`
-  cookie and no automatic account creation.
+- **Optional OAuth** (Google, Facebook, Microsoft Entra ID) with PKCE, a
+  browser-bound `state` cookie and no automatic account creation.
 
 ---
 
@@ -288,14 +288,16 @@ instead (see _Password login_ under Migration).
 
 #### OAuth
 
-| Option                     | Default                                                     | Description                                                                                                                                                                                                                                |
-| -------------------------- | ----------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `oauth.providers.google`   | `GOOGLE_OAUTH_CLIENT_ID` / `GOOGLE_OAUTH_CLIENT_SECRET`     | `{ clientId, clientSecret }`.                                                                                                                                                                                                              |
-| `oauth.providers.facebook` | `FACEBOOK_OAUTH_CLIENT_ID` / `FACEBOOK_OAUTH_CLIENT_SECRET` | `{ clientId, clientSecret }`.                                                                                                                                                                                                              |
-| `oauth.allowUser`          | –                                                           | Extra guard, same shape as `magicLink.allowUser`.                                                                                                                                                                                          |
-| `oauth.autoCreateUsers`    | **`false`**                                                 | Create an account for a provider email that has none. Only ever honoured for a **verified** provider email.                                                                                                                                |
-| `oauth.linkByEmail`        | **`false`**                                                 | Attach a provider identity to an **existing** account with the same verified email. Off: only identities that are already linked can sign in. When on, the link is written only after the access rules and `allowUser` accepted the login. |
-| `oauth.applicationContext` | `defaultContext`                                            | Application context assigned to users created through OAuth.                                                                                                                                                                               |
+| Option                               | Default                                                                                     | Description                                                                                                                                                                                                                                |
+| ------------------------------------ | ------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `oauth.providers.google`             | `GOOGLE_OAUTH_CLIENT_ID` / `GOOGLE_OAUTH_CLIENT_SECRET`                                     | `{ clientId, clientSecret }`.                                                                                                                                                                                                              |
+| `oauth.providers.facebook`           | `FACEBOOK_OAUTH_CLIENT_ID` / `FACEBOOK_OAUTH_CLIENT_SECRET`                                 | `{ clientId, clientSecret }`.                                                                                                                                                                                                              |
+| `oauth.providers.microsoft`          | `MICROSOFT_OAUTH_CLIENT_ID` / `MICROSOFT_OAUTH_CLIENT_SECRET` / `MICROSOFT_OAUTH_TENANT_ID` | `{ clientId, clientSecret, tenantId, allowGuests? }`. `tenantId` is a tenant ID (GUID, recommended) or a verified tenant domain; `common`, `organizations` and `consumers` are rejected at startup. See _Microsoft Entra ID_ below.        |
+| `oauth.allowUser`                    | –                                                                                           | Extra guard, same shape as `magicLink.allowUser`.                                                                                                                                                                                          |
+| `oauth.autoCreateUsers`              | **`false`**                                                                                 | Create an account for a provider email that has none. Only ever honoured for a **verified** provider email.                                                                                                                                |
+| `oauth.linkByEmail`                  | **`false`**                                                                                 | Attach a provider identity to an **existing** account with the same verified email. Off: only identities that are already linked can sign in. When on, the link is written only after the access rules and `allowUser` accepted the login. |
+| `oauth.providers.<name>.linkByEmail` | `oauth.linkByEmail` (Microsoft: **`false`**, the global flag does not apply)                | Per-provider override of `oauth.linkByEmail` (any provider). Lets you trust e-mail addresses from one provider only. Microsoft needs an explicit `true` and a `xms_edov` token.                                                            |
+| `oauth.applicationContext`           | `defaultContext`                                                                            | Application context assigned to users created through OAuth.                                                                                                                                                                               |
 
 #### Onboarding
 
@@ -705,6 +707,176 @@ access rules and `oauth.allowUser` accepted the login; a denied login leaves no
 link behind. The `socialAccounts` field is read-only over REST (field-level
 access), so a user cannot plant a provider id in their own document.
 
+#### Microsoft Entra ID
+
+Sign in with a work or school account through the Microsoft identity platform
+(OAuth 2.0 authorization code flow with OpenID Connect, v2.0 endpoints). It is a
+third provider next to Google and Facebook and uses the same machinery: PKCE,
+the browser-bound `state` cookie, no automatic account creation and the access
+rules before any link is written.
+
+```ts
+enableOAuth: true,
+oauth: {
+  providers: {
+    microsoft: {
+      clientId: process.env.MICROSOFT_OAUTH_CLIENT_ID!,
+      clientSecret: process.env.MICROSOFT_OAUTH_CLIENT_SECRET!,
+      tenantId: process.env.MICROSOFT_OAUTH_TENANT_ID!, // tenant ID (GUID) or verified domain
+      // linkByEmail: true, // opt in for this provider only, see below
+    },
+  },
+},
+```
+
+**Register the app** in the Microsoft Entra admin center (App registrations):
+
+1. _New registration_. Supported account types: **Accounts in this
+   organizational directory only** (single tenant).
+2. Redirect URI, platform **Web**:
+   `https://<your-host>/api/auth/oauth/microsoft/callback` (the path follows
+   Payload's `routes.api`; for local development
+   `http://localhost:3000/api/auth/oauth/microsoft/callback`).
+3. _Certificates & secrets_: create a client secret and use its **value** as
+   `MICROSOFT_OAUTH_CLIENT_SECRET` (it is shown once, and expires).
+4. _API permissions_: Microsoft Graph, **delegated**: `openid`, `profile`,
+   `email`. These need no admin consent. The plugin requests the scopes
+   `openid profile email` and does not request `offline_access`.
+5. Copy the _Application (client) ID_ and the _Directory (tenant) ID_ into
+   `MICROSOFT_OAUTH_CLIENT_ID` and `MICROSOFT_OAUTH_TENANT_ID`.
+6. Optional, only for the `xms_edov` rule below: _Token configuration_, add the
+   optional claim `xms_edov` to the **ID token**.
+7. Strongly recommended: add the optional claim `acct` to the **ID token**.
+   Without it, guest rejection cannot be guaranteed (see _Guest accounts_
+   below).
+
+| Env var                         | Purpose                                     |
+| ------------------------------- | ------------------------------------------- |
+| `MICROSOFT_OAUTH_CLIENT_ID`     | Application (client) ID.                    |
+| `MICROSOFT_OAUTH_CLIENT_SECRET` | Client secret value.                        |
+| `MICROSOFT_OAUTH_TENANT_ID`     | Tenant ID (GUID) or verified tenant domain. |
+
+**Tenant.** `common`, `organizations` and `consumers` are **rejected at
+startup**: they would let accounts from any organization (or personal Microsoft
+accounts) reach your callback, and the e-mail rules below could not tell them
+apart from your own staff. A missing tenant also fails at startup when the
+client ID and secret are set. Use the GUID: only a GUID lets the plugin require
+that the token's `tid` equals your tenant. A domain works, but then the plugin
+can only check that the token's issuer matches its own `tid`. The signing keys
+are fetched from the tenant-specific keys endpoint
+(`https://login.microsoftonline.com/<tenant>/discovery/v2.0/keys`). Apps with a
+custom signing key (claims-mapping policy) are not supported.
+
+**What the plugin validates.** The identity comes from the `id_token` returned
+by the token endpoint (back-channel, with your client secret). It is verified
+anyway, with the `jose` dependency the plugin already uses: RS256 signature
+against the tenant's published keys, `iss` =
+`https://login.microsoftonline.com/<tid>/v2.0`, `aud` = your client ID,
+`exp`/`nbf` (60 s tolerance), `tid` (equal to the configured GUID, never the
+personal-account tenant), and the OpenID Connect `nonce`, which is derived from
+the browser-bound state nonce. Any failure is a plain `oauth_failed` redirect (a
+rejected B2B guest gets `guest_not_allowed`, see _Guest accounts_).
+
+**Identity and e-mail.** Accounts are linked by the stable `<tid>.<oid>`
+identity, never by e-mail. For matching and for the access rules the plugin uses
+only the `email` claim. It does **not** fall back to `preferred_username` or
+`upn`: Microsoft documents them as mutable and not suitable for authorization.
+Microsoft documents the `email` claim the same way ("not guaranteed to be
+correct", mutable, never for authorization), so the plugin treats it as
+**unverified** unless the token carries the optional claim `xms_edov: true`. Per
+the
+[optional claims reference](https://learn.microsoft.com/entra/identity-platform/optional-claims-reference)
+`xms_edov` is a boolean that is only returned when the `email` claim is present;
+its value says whether the owner of the address's domain was verified. Tenant
+membership alone is **not** enough, also not with a GUID-pinned tenant: an
+administrator can set a member's `mail` to any address. Enable the `xms_edov`
+optional claim (registration step 6) if you want to link or create accounts.
+
+The verified flag gates linking by e-mail **and** `oauth.autoCreateUsers`; the
+access rules (`access.allowedDomains` etc.) run against the same address.
+
+An unverified address can still sign in to an account that is already linked,
+but it can never create or link an account. A linked identity also signs in when
+the token has no `email` claim (the stored address of the account feeds the
+access rules); linking or creating an account needs an `email` claim, so users
+need a mail attribute in Entra first. Unknown users get the same generic
+`not_allowed` redirect as with the other providers.
+
+For a login that matches an already linked identity, the access rules use the
+**stored** e-mail of the local account, unless the token's address is verified
+(`xms_edov: true`). An unverified `email` claim never changes what the access
+rules see.
+
+**Guest accounts.** B2B guests are **rejected by default**
+(`oauth.providers.microsoft.allowGuests: false`; set `true` to accept them).
+With `allowGuests` off, the plugin treats a token as a guest (fail closed) when
+
+- the optional claim `acct` is present and not `0` (Microsoft: `0` for a member
+  of the tenant, `1` for a guest), **or**
+- the `idp` claim is present and does not name the token's own tenant. Per the
+  [ID token claims reference](https://learn.microsoft.com/entra/identity-platform/id-token-claims-reference)
+  `idp` is identical to `iss` unless the account is not in the issuer's tenant
+  (guests, or personal accounts such as `live.com`); if `idp` is absent, `iss`
+  applies. The plugin accepts `idp` equal to the issuer, or a Microsoft STS URL
+  (e.g. `https://sts.windows.net/<tid>/`) for the token's own `tid`; anything
+  else is a guest.
+
+**`acct` is required for reliable detection.** Microsoft only emits `idp` for
+guests in some scenarios ("emitted in federated domain scenarios involving
+guests users and should always be sent in managed domain scenarios"), so a token
+with neither `acct` nor `idp` cannot be classified. Such a login is
+**accepted**, and the plugin logs a warning once per process on the first such
+login ("neither the acct nor the idp claim ... guests are NOT rejected"). Add
+`acct` to the ID token (registration step 7) so that guest rejection is
+dependable; do not rely on it otherwise. Combine it with the access rules
+(`access.allowedDomains` etc.) when guests must never get in.
+
+A rejected guest is redirected to `/login?error=guest_not_allowed` (the login
+form shows its generic error text) and the plugin logs a warning (not an error)
+with how the guest was detected (`acct` or `idp`), never claim values.
+
+**Troubleshooting `email_missing` / `email_unverified`.** On these failures the
+plugin logs which relevant claims the ID token carried, as names only
+(`hasEmail`, `hasXmsEdov`, `hasAcct`, `hasIdp`), never claim values, plus a
+`reason`: `provider_email_missing` (the token has no `email` claim), or
+`linked_user_without_stored_email_and_unverified_provider_email` (the identity
+is linked, but the local account has no stored e-mail and the token's address is
+unverified, so it is not used; set the e-mail on the local account or enable
+`xms_edov`). Both end in the `email_missing` redirect.
+
+- `hasEmail: false`: the Entra user has no `mail` attribute (no mailbox). The
+  `email` claim is only issued when the user has one; set it on the user in
+  Entra. The `email` scope is requested by the plugin.
+- `hasEmail: true, hasXmsEdov: false` with `email_unverified`: the address is
+  treated as unverified. Add the optional claim `xms_edov` to the ID token
+  (Token configuration). Microsoft only returns it when the `email` claim is
+  present and the domain is verified for the tenant.
+
+**Linking by e-mail, per provider.** `oauth.linkByEmail` is global and `false`
+by default. `oauth.providers.<name>.linkByEmail` overrides it per provider. For
+**Microsoft the global flag does not apply** (fail closed): only an explicit
+`oauth.providers.microsoft.linkByEmail: true` enables linking there, so an app
+that opted in for Google does not silently trust Microsoft addresses. It still
+requires `xms_edov: true`. Trade-off: with `true`, anybody who can set the
+`email` of a user in your tenant (tenant administrators, or a directory sync
+that is not under your control) can take over the local account with that
+address. Enable it only for a tenant you own and administer, keep the access
+rules (`access.allowedRoles` etc.) in place, and prefer linking identities by
+hand. The identity is written only after the access rules and `oauth.allowUser`
+accepted the login.
+
+**Admin login button.** `Sign in with Microsoft` (German:
+`Mit Microsoft anmelden`) with Microsoft's unaltered four-square logo, shown
+when the provider is configured and listed in `adminUI.oauthProviders` (default:
+every configured provider). Microsoft's branding guidelines suggest adding the
+words "work or school account" next to the button; override
+`payloadAuthPlugin:oauth.signInWithMicrosoft` through `config.i18n.translations`
+if you want that.
+
+Upgrading from 0.2.x: see [Migration from 0.2.0](#migration-from-020). Nothing
+changes unless you configure the Microsoft provider; existing `socialAccounts`
+entries are untouched.
+
 ---
 
 ## API endpoints
@@ -914,32 +1086,33 @@ attacker domain.
 v0.3.0 is a **breaking release**. This table compares against the published
 **0.2.0** only.
 
-| In 0.2.0                                                                                                                                                                                                                                                                                                                   | In 0.3.0                                                                                                                                                                                                                                                                                                   |
-| -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| The plugin set `disableLocalStrategy: true` and installed its own `payload-auth` strategy; sessions lived in a custom `sessions` collection with an access + a refresh cookie, signed with the raw `PAYLOAD_SECRET`.                                                                                                       | Native Payload sessions: Payload's local strategy, `sessions` array on the user, one `payload-token` cookie signed with `payload.secret`. Payload's own refresh, logout and `/api/users/me` work. All existing users are signed out once.                                                                  |
-| Payload's email+password login, `forgot-password`, `reset-password` and first-user registration were unavailable (`disableLocalStrategy`).                                                                                                                                                                                 | The local strategy is registered (native sessions need it), so these endpoints are **rejected with `403` by default** to keep 0.2.0's behaviour. Opt back in with `passwordLogin: { enabled: true }`. See the note below.                                                                                  |
-| An app that set `auth.disableLocalStrategy` itself was overridden without notice.                                                                                                                                                                                                                                          | The plugin **throws at startup** with a message naming `passwordLogin`. Remove the setting.                                                                                                                                                                                                                |
-| The plugin added its own `email` field and no password fields (local strategy off).                                                                                                                                                                                                                                        | Payload injects `email`, `salt`, `hash` and `sessions` itself (local strategy on). Payload requires a password on create: use `generateUnusablePassword()` for passwordless accounts. On a SQL adapter this is a schema migration.                                                                         |
-| `sessionsCollectionSlug`, `sessionCleanup`, `contexts.<name>.sessionLifetime`, `tokens.defaultSessionLifetime`, the `cleanup-expired-sessions` job                                                                                                                                                                         | Removed. Session lifetime is `tokens.accessTokenLifetime` (Payload's `auth.tokenExpiration`). Left-over documents in a `sessions` collection can be dropped.                                                                                                                                               |
-| `tokens.accessTokenLifetime` default `900` (15 min) for the access token, refreshed through a 7-day refresh cookie.                                                                                                                                                                                                        | Default **`7200`** (2 h) — Payload's own default — and it is the lifetime of the whole session token. Combine with `admin.autoRefresh: true` for long-lived sessions (e.g. `90 * 24 * 60 * 60`).                                                                                                           |
-| No access rule configured: every existing user could log in.                                                                                                                                                                                                                                                               | **Every login is denied** until `access.isAllowed` / `allowedRoles` / `allowedDomains` is configured, or `access.allowAllExistingUsers: true` is set deliberately. A startup error names the options.                                                                                                      |
-| No `access` option: nothing restricted who could use a flow beyond "an account exists".                                                                                                                                                                                                                                    | `access.*` is enforced on **every** session-issuing path, including Payload's own password login/reset and **both** refresh endpoints (`/api/users/refresh-token` and `/api/auth/refresh`). A lost role revokes the sessions.                                                                              |
-| `magicLink.autoCreateUsers` default `true`.                                                                                                                                                                                                                                                                                | Default **`false`**.                                                                                                                                                                                                                                                                                       |
-| `enableOAuth` default `true`.                                                                                                                                                                                                                                                                                              | Default **`false`**.                                                                                                                                                                                                                                                                                       |
-| OAuth created an account for every verified provider email and linked the identity to any existing account with the same email.                                                                                                                                                                                            | `oauth.autoCreateUsers` (default `false`) and `oauth.linkByEmail` (default `false`): only already linked identities sign in unless you opt in, and a link is written after the access rules accepted the login. Existing `socialAccounts` links keep working. PKCE and a browser-bound `state` are new.    |
-| `socialAccounts`, `lastLoginAt`, `lastLoginIp`, `applicationContext` writable by any user who may update their own document.                                                                                                                                                                                               | Field-level access: `socialAccounts`, `lastLoginAt`, `lastLoginIp` cannot be written over REST; a user cannot change their own `applicationContext`.                                                                                                                                                       |
-| Any authenticated user could `POST /api/webauthn-credentials` with a foreign `user` id.                                                                                                                                                                                                                                    | The passkey and the other internal collections deny every REST operation; credentials are only written by `register-verify`, bound to the session user.                                                                                                                                                    |
-| Magic link: JWT, one-time flag stored on the session document, address-specific limit of 5 per 15 min per IP answered `429`, in-memory counters.                                                                                                                                                                           | Hashed single-use record, bound to the account email, re-checked on click. Database-backed limiter (new `auth-rate-limits` collection): per IP **and** per address (generic `200`, no existence oracle). Links keep their original expiry — never extended.                                                |
-| Passkey challenge in a signed JWT (`challengeToken` in the responses and requests).                                                                                                                                                                                                                                        | Server-side single-use challenge in `webauthn-challenges` plus an HttpOnly challenge cookie. Responses no longer contain `challengeToken`; the shipped components handle it.                                                                                                                               |
-| `userVerification: 'preferred'`, no step-up, no passkey limit, `webauthn` options: `canManageUser` only.                                                                                                                                                                                                                   | `userVerification: 'required'`; registration needs a session younger than `webauthn.registrationMaxSessionAgeSeconds` (10 min, else `401 { code: 'reauth_required' }`); `webauthn.maxPerUser` (20); `promptAfterLogin`, `promptReminderDays`. `canManageUser` may be async and must return exactly `true`. |
-| The `rpID` option was effectively ignored; the rpID came from the request host.                                                                                                                                                                                                                                            | A configured `rpID` **wins**, accepts apex + subdomains; origins outside it are reported on `onInit`.                                                                                                                                                                                                      |
-| `serverURL` fell back to `http://localhost:3000`.                                                                                                                                                                                                                                                                          | **Throws in production** (`NODE_ENV=production`) when neither `serverURL` nor `NEXT_PUBLIC_SERVER_URL` is set.                                                                                                                                                                                             |
-| Client IP = first `x-forwarded-for` entry (client-claimed), no configuration.                                                                                                                                                                                                                                              | `rateLimit.clientIpHeaders` (default `['x-forwarded-for']`, **right-most** entry, `forwardedForIndex`). Requests without a trusted IP share one bucket. Nothing is auto-detected: on Vercel set `['x-vercel-forwarded-for']` yourself.                                                                     |
-| Payload's password lockout (`maxLoginAttempts`/`lockTime`) had no effect: the local strategy was disabled, so the lock was neither enforced nor cleared on any login path.                                                                                                                                                 | Passkey/magic link/OAuth ignore Payload's password lock and clear it by default; `accountLockout.blockPasswordlessLogins: true` makes them honour it (new, opt-in).                                                                                                                                        |
-| 0.2.0 had no role matching at all (no `access` option).                                                                                                                                                                                                                                                                    | **New:** `access.allowedRoles` / `access.roleFields` match roles, populated role documents are read through `access.roleDocumentKeys` (default `['slug', 'id']`, the id always included). Apps whose roles collection stores the name elsewhere must list the field.                                       |
-| English-only emails and admin UI strings; fire-and-forget mail send.                                                                                                                                                                                                                                                       | German + English emails (`email.messages` / `email.translate` to reword or add languages) and admin UI through Payload's i18n (merged into the languages your app configured); mail is awaited so serverless runtimes cannot drop it.                                                                      |
-| Exports `signAccessToken`, `verifyAccessToken`, `generateDeviceFingerprint`, `createSession`, `invalidate*Session*`, `cleanupExpiredSessions`, `buildSessionsCollection`, `buildAuthCookieHeader`, `buildClearCookieHeader`, `generateSecureToken`, `buildDefaultMagicLinkEmail`, `AUTH_STRATEGY_NAME`, `DEFAULT_SESSION*` | Removed. Use `issuePayloadSession` / `revokePayloadSession` / `revokeAllPayloadSessions` and `buildMagicLinkEmail`. New helpers: `cleanupExpiredAuthRecords`, `evaluateAccess`, `generateUnusablePassword` and friends.                                                                                    |
-| `@simplewebauthn/*` and `jose` dependencies only.                                                                                                                                                                                                                                                                          | New **peer** dependencies `@payloadcms/translations` and `@payloadcms/next` (both installed with Payload), and the supported Payload range is now `^3.60.0` (was `^3.0.0`). No new runtime dependencies.                                                                                                   |
+| In 0.2.0                                                                                                                                                                                                                                                                                                                   | In 0.3.0                                                                                                                                                                                                                                                                                                                                                  |
+| -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| The plugin set `disableLocalStrategy: true` and installed its own `payload-auth` strategy; sessions lived in a custom `sessions` collection with an access + a refresh cookie, signed with the raw `PAYLOAD_SECRET`.                                                                                                       | Native Payload sessions: Payload's local strategy, `sessions` array on the user, one `payload-token` cookie signed with `payload.secret`. Payload's own refresh, logout and `/api/users/me` work. All existing users are signed out once.                                                                                                                 |
+| Payload's email+password login, `forgot-password`, `reset-password` and first-user registration were unavailable (`disableLocalStrategy`).                                                                                                                                                                                 | The local strategy is registered (native sessions need it), so these endpoints are **rejected with `403` by default** to keep 0.2.0's behaviour. Opt back in with `passwordLogin: { enabled: true }`. See the note below.                                                                                                                                 |
+| An app that set `auth.disableLocalStrategy` itself was overridden without notice.                                                                                                                                                                                                                                          | The plugin **throws at startup** with a message naming `passwordLogin`. Remove the setting.                                                                                                                                                                                                                                                               |
+| The plugin added its own `email` field and no password fields (local strategy off).                                                                                                                                                                                                                                        | Payload injects `email`, `salt`, `hash` and `sessions` itself (local strategy on). Payload requires a password on create: use `generateUnusablePassword()` for passwordless accounts. On a SQL adapter this is a schema migration.                                                                                                                        |
+| `sessionsCollectionSlug`, `sessionCleanup`, `contexts.<name>.sessionLifetime`, `tokens.defaultSessionLifetime`, the `cleanup-expired-sessions` job                                                                                                                                                                         | Removed. Session lifetime is `tokens.accessTokenLifetime` (Payload's `auth.tokenExpiration`). Left-over documents in a `sessions` collection can be dropped.                                                                                                                                                                                              |
+| `tokens.accessTokenLifetime` default `900` (15 min) for the access token, refreshed through a 7-day refresh cookie.                                                                                                                                                                                                        | Default **`7200`** (2 h) — Payload's own default — and it is the lifetime of the whole session token. Combine with `admin.autoRefresh: true` for long-lived sessions (e.g. `90 * 24 * 60 * 60`).                                                                                                                                                          |
+| No access rule configured: every existing user could log in.                                                                                                                                                                                                                                                               | **Every login is denied** until `access.isAllowed` / `allowedRoles` / `allowedDomains` is configured, or `access.allowAllExistingUsers: true` is set deliberately. A startup error names the options.                                                                                                                                                     |
+| No `access` option: nothing restricted who could use a flow beyond "an account exists".                                                                                                                                                                                                                                    | `access.*` is enforced on **every** session-issuing path, including Payload's own password login/reset and **both** refresh endpoints (`/api/users/refresh-token` and `/api/auth/refresh`). A lost role revokes the sessions.                                                                                                                             |
+| `magicLink.autoCreateUsers` default `true`.                                                                                                                                                                                                                                                                                | Default **`false`**.                                                                                                                                                                                                                                                                                                                                      |
+| `enableOAuth` default `true`.                                                                                                                                                                                                                                                                                              | Default **`false`**.                                                                                                                                                                                                                                                                                                                                      |
+| OAuth created an account for every verified provider email and linked the identity to any existing account with the same email.                                                                                                                                                                                            | `oauth.autoCreateUsers` (default `false`) and `oauth.linkByEmail` (default `false`): only already linked identities sign in unless you opt in, and a link is written after the access rules accepted the login. Existing `socialAccounts` links keep working. PKCE and a browser-bound `state` are new.                                                   |
+| New in 0.3.0: the `microsoft` OAuth provider, and `oauth.providers.<name>.linkByEmail`.                                                                                                                                                                                                                                    | Opt-in, defaults unchanged (`oauth.linkByEmail` stays `false` and does **not** apply to Microsoft). **Startup error** if `MICROSOFT_OAUTH_CLIENT_ID`/`_SECRET` are set while `enableOAuth` is on and the tenant is missing or `common`/`organizations`/`consumers`: set `MICROSOFT_OAUTH_TENANT_ID` to a tenant GUID or domain, or unset the credentials. |
+| `socialAccounts`, `lastLoginAt`, `lastLoginIp`, `applicationContext` writable by any user who may update their own document.                                                                                                                                                                                               | Field-level access: `socialAccounts`, `lastLoginAt`, `lastLoginIp` cannot be written over REST; a user cannot change their own `applicationContext`.                                                                                                                                                                                                      |
+| Any authenticated user could `POST /api/webauthn-credentials` with a foreign `user` id.                                                                                                                                                                                                                                    | The passkey and the other internal collections deny every REST operation; credentials are only written by `register-verify`, bound to the session user.                                                                                                                                                                                                   |
+| Magic link: JWT, one-time flag stored on the session document, address-specific limit of 5 per 15 min per IP answered `429`, in-memory counters.                                                                                                                                                                           | Hashed single-use record, bound to the account email, re-checked on click. Database-backed limiter (new `auth-rate-limits` collection): per IP **and** per address (generic `200`, no existence oracle). Links keep their original expiry — never extended.                                                                                               |
+| Passkey challenge in a signed JWT (`challengeToken` in the responses and requests).                                                                                                                                                                                                                                        | Server-side single-use challenge in `webauthn-challenges` plus an HttpOnly challenge cookie. Responses no longer contain `challengeToken`; the shipped components handle it.                                                                                                                                                                              |
+| `userVerification: 'preferred'`, no step-up, no passkey limit, `webauthn` options: `canManageUser` only.                                                                                                                                                                                                                   | `userVerification: 'required'`; registration needs a session younger than `webauthn.registrationMaxSessionAgeSeconds` (10 min, else `401 { code: 'reauth_required' }`); `webauthn.maxPerUser` (20); `promptAfterLogin`, `promptReminderDays`. `canManageUser` may be async and must return exactly `true`.                                                |
+| The `rpID` option was effectively ignored; the rpID came from the request host.                                                                                                                                                                                                                                            | A configured `rpID` **wins**, accepts apex + subdomains; origins outside it are reported on `onInit`.                                                                                                                                                                                                                                                     |
+| `serverURL` fell back to `http://localhost:3000`.                                                                                                                                                                                                                                                                          | **Throws in production** (`NODE_ENV=production`) when neither `serverURL` nor `NEXT_PUBLIC_SERVER_URL` is set.                                                                                                                                                                                                                                            |
+| Client IP = first `x-forwarded-for` entry (client-claimed), no configuration.                                                                                                                                                                                                                                              | `rateLimit.clientIpHeaders` (default `['x-forwarded-for']`, **right-most** entry, `forwardedForIndex`). Requests without a trusted IP share one bucket. Nothing is auto-detected: on Vercel set `['x-vercel-forwarded-for']` yourself.                                                                                                                    |
+| Payload's password lockout (`maxLoginAttempts`/`lockTime`) had no effect: the local strategy was disabled, so the lock was neither enforced nor cleared on any login path.                                                                                                                                                 | Passkey/magic link/OAuth ignore Payload's password lock and clear it by default; `accountLockout.blockPasswordlessLogins: true` makes them honour it (new, opt-in).                                                                                                                                                                                       |
+| 0.2.0 had no role matching at all (no `access` option).                                                                                                                                                                                                                                                                    | **New:** `access.allowedRoles` / `access.roleFields` match roles, populated role documents are read through `access.roleDocumentKeys` (default `['slug', 'id']`, the id always included). Apps whose roles collection stores the name elsewhere must list the field.                                                                                      |
+| English-only emails and admin UI strings; fire-and-forget mail send.                                                                                                                                                                                                                                                       | German + English emails (`email.messages` / `email.translate` to reword or add languages) and admin UI through Payload's i18n (merged into the languages your app configured); mail is awaited so serverless runtimes cannot drop it.                                                                                                                     |
+| Exports `signAccessToken`, `verifyAccessToken`, `generateDeviceFingerprint`, `createSession`, `invalidate*Session*`, `cleanupExpiredSessions`, `buildSessionsCollection`, `buildAuthCookieHeader`, `buildClearCookieHeader`, `generateSecureToken`, `buildDefaultMagicLinkEmail`, `AUTH_STRATEGY_NAME`, `DEFAULT_SESSION*` | Removed. Use `issuePayloadSession` / `revokePayloadSession` / `revokeAllPayloadSessions` and `buildMagicLinkEmail`. New helpers: `cleanupExpiredAuthRecords`, `evaluateAccess`, `generateUnusablePassword` and friends.                                                                                                                                   |
+| `@simplewebauthn/*` and `jose` dependencies only.                                                                                                                                                                                                                                                                          | New **peer** dependencies `@payloadcms/translations` and `@payloadcms/next` (both installed with Payload), and the supported Payload range is now `^3.60.0` (was `^3.0.0`). No new runtime dependencies.                                                                                                                                                  |
 
 ### Password login
 
