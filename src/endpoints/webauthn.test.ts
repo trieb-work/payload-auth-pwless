@@ -752,9 +752,7 @@ describe('passkey management', () => {
     const renamed = await handlers.renameCredential(
       request(h, { body: { deviceName: 'Office PC' }, routeParams: { id: 'missing' } }),
     )
-    const deleted = await handlers.deleteCredential(
-      request(h, { routeParams: { id: 'missing' } }),
-    )
+    const deleted = await handlers.deleteCredential(request(h, { routeParams: { id: 'missing' } }))
 
     expect(renamed.status).toBe(404)
     expect(deleted.status).toBe(404)
