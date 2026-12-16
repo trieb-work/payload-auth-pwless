@@ -670,6 +670,22 @@ Never trust an unverified provider email: an unverified address is only ever
 matched against an already linked social identity, so it cannot be used to take
 over an existing account.
 
+`oauth.allowUser` runs for a brand-new account (with `user = { email }`) before
+it is created, and again for the resolved user before a session is issued, so a
+denied login never leaves an account behind.
+
+PKCE (`S256`) is used where the provider supports it. The `code_verifier` is
+carried in the signed but not encrypted `state` JWT, so it is readable by anyone
+who sees the callback URL; the protection against a stolen code comes from the
+provider's `client_secret` requirement and the nonce cookie that binds the
+`state` to the initiating browser.
+
+**Upgrade note (Facebook):** Facebook returns no `email_verified` claim, so its
+profiles are now treated as `emailVerified = false`. Facebook logins can no
+longer create accounts or link by email; only identities already stored in
+`socialAccounts` can sign in. Previously (v0.2.0) the email was assumed
+verified.
+
 **Linking by email is opt-in.** A provider login whose verified email matches an
 existing account does **not** attach the provider identity to it unless
 `oauth.linkByEmail: true`. Trusting `email_verified` is a known takeover vector

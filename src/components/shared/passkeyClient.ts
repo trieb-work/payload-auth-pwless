@@ -34,12 +34,15 @@ const PROMPT_STORAGE_KEY = 'payload-auth-pwless:passkey-prompt-dismissed-at'
 const PROMPT_DISMISSED_PERMANENTLY = 'never'
 
 export class ApiError extends Error {
+  /** Machine-readable error code from the response body (e.g. `reauth_required`). */
+  code?: string
   status: number
 
-  constructor(message: string, status: number) {
+  constructor(message: string, status: number, code?: string) {
     super(message)
     this.name = 'ApiError'
     this.status = status
+    this.code = code
   }
 }
 
@@ -58,15 +61,17 @@ async function postJson<T>(url: string, body?: unknown): Promise<T> {
 
   if (!response.ok) {
     let message = `HTTP ${response.status}`
+    let code: string | undefined
 
     try {
-      const payload = (await response.json()) as { error?: string }
+      const payload = (await response.json()) as { code?: unknown; error?: string }
       message = payload.error || message
+      code = typeof payload.code === 'string' ? payload.code : undefined
     } catch {
       // Non-JSON error body — keep the status message.
     }
 
-    throw new ApiError(message, response.status)
+    throw new ApiError(message, response.status, code)
   }
 
   return (await response.json()) as T
@@ -325,8 +330,14 @@ export function dismissPasskeyPrompt(permanently = false): void {
 /**
  * Maps low-level WebAuthn/DOM exceptions to the plugin's error keys.
  */
-export function passkeyErrorKey(error: unknown): 'generic' | 'passkeyCancelled' | 'passkeyFailed' {
+export function passkeyErrorKey(
+  error: unknown,
+): 'generic' | 'passkeyCancelled' | 'passkeyFailed' | 'reauthRequired' {
   if (error instanceof ApiError) {
+    if (error.code === 'reauth_required') {
+      return 'reauthRequired'
+    }
+
     return error.status === 429 ? 'generic' : 'passkeyFailed'
   }
 

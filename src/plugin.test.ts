@@ -215,8 +215,31 @@ describe('authPlugin config transformation', () => {
     }
 
     expect(components.beforeLogin[0].path).toContain('AdminMagicLinkLogin')
-    expect(components.afterLogin[0].path).toContain('AdminLoginButtons')
     expect(components.beforeDashboard[0].path).toContain('AddPasskeyPrompt')
+  })
+
+  it('renders the passkey login button only once with the default options', () => {
+    const components = apply().admin?.components as {
+      afterLogin: { clientProps?: Record<string, unknown>; path: string }[]
+      beforeLogin: { clientProps?: Record<string, unknown>; path: string }[]
+    }
+
+    expect(components.beforeLogin[0].clientProps?.showPasskey).toBe(true)
+    // No OAuth providers, so the button group would only repeat the passkey button.
+    expect(components.afterLogin).toHaveLength(0)
+  })
+
+  it('keeps the passkey button in the button group when magic links are off', () => {
+    const components = apply({ enableMagicLink: false }).admin?.components as {
+      afterLogin: { clientProps?: Record<string, unknown>; path: string }[]
+      beforeLogin: { path: string }[]
+    }
+
+    expect(components.beforeLogin.map((entry) => entry.path).join()).not.toContain(
+      'AdminMagicLinkLogin',
+    )
+    expect(components.afterLogin).toHaveLength(1)
+    expect(components.afterLogin[0].clientProps?.showPasskey).toBe(true)
   })
 
   describe("Payload's configured API route", () => {
@@ -236,7 +259,9 @@ describe('authPlugin config transformation', () => {
     }
 
     it('defaults the admin components to /api', () => {
-      const { components, passkeyField } = injected(apply())
+      const { components, passkeyField } = injected(
+        apply({ adminUI: { oauthProviders: ['google'] } }),
+      )
 
       expect(components.beforeLogin[0].clientProps?.apiBase).toBe('/api')
       expect(components.afterLogin[0].clientProps?.apiBase).toBe('/api')
@@ -245,7 +270,10 @@ describe('authPlugin config transformation', () => {
     })
 
     it('hands routes.api and serverURL to every injected component', () => {
-      const config = authPlugin({ serverURL: 'https://example.com' })({
+      const config = authPlugin({
+        adminUI: { oauthProviders: ['google'] },
+        serverURL: 'https://example.com',
+      })({
         ...incomingConfig(),
         routes: { admin: '/admin', api: '/cms-api' },
         serverURL: 'https://cms.example.com',
