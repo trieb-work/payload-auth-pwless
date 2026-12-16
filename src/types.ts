@@ -496,9 +496,11 @@ export interface OAuthProviderCredentials {
  */
 export interface MicrosoftOAuthCredentials extends OAuthProviderCredentials {
   /**
-   * Accept B2B guest accounts (ID token claim `acct` = `1`). Default `false`:
-   * guests are rejected. The `acct` optional claim must be enabled on the ID
-   * token for guests to be recognised.
+   * Accept B2B guest accounts. Default `false`: guests are rejected with the
+   * failure code `guest_not_allowed`. A guest is recognised by the optional ID
+   * token claim `acct` (`1`) or by an `idp` claim that names another identity
+   * provider/tenant than the issuer. Add `acct` to the ID token: a token with
+   * neither claim cannot be classified, is accepted, and a warning is logged.
    */
   allowGuests?: boolean
   /**

@@ -18,9 +18,13 @@ import { createRemoteJWKSet, jwtVerify } from 'jose'
  *   signing algorithm RS256. The tenant-specific keys endpoint is used so that
  *   only keys published for the configured tenant are accepted. Apps with a
  *   custom signing key (claims-mapping policy) are not supported.
- * - Optional claims reference: `xms_edov` (email domain owner verified) and
+ * - Optional claims reference: `xms_edov` (boolean, whether the email domain
+ *   owner was verified; only returned when the `email` claim is present) and
  *   `acct` (0 member, 1 guest). `email` is mutable and not for authorization
- *   (ID token claims reference); `idp` differs from `iss` for guests.
+ *   (ID token claims reference). `idp` "is identical to the value of the issuer
+ *   claim unless the user account isn't in the same tenant as the issuer -
+ *   guests, for instance. If the claim isn't present, it means that the value
+ *   of `iss` can be used instead."
  *   https://learn.microsoft.com/entra/identity-platform/id-token-claims-reference
  *   https://learn.microsoft.com/entra/identity-platform/optional-claims-reference
  */
@@ -53,6 +57,29 @@ export function deriveOidcNonce(stateNonce: string): string {
   return createHash('sha256').update(`oidc-nonce:${stateNonce}`).digest('base64url')
 }
 
+/**
+ * Thrown when a B2B guest signs in while `allowGuests` is not enabled. Callers
+ * map it to a dedicated failure code. The message carries no token data.
+ */
+export class MicrosoftGuestNotAllowedError extends Error {
+  readonly detectedBy: 'acct' | 'idp'
+
+  constructor(detectedBy: 'acct' | 'idp') {
+    super(
+      `ID token is from a B2B guest account (detected via ${detectedBy}); set allowGuests to accept`,
+    )
+    this.name = 'MicrosoftGuestNotAllowedError'
+    this.detectedBy = detectedBy
+  }
+}
+
+/**
+ * How the guest check was decided: `acct` (optional claim), `idp` (the identity
+ * provider claim compared with the issuer), or `undetermined` when the token
+ * carried neither claim, so a guest could not be told apart from a member.
+ */
+export type MicrosoftGuestDetection = 'acct' | 'idp' | 'undetermined'
+
 export interface MicrosoftIdentity {
   /**
    * Which relevant claims the token carried (names only, never values), for
@@ -69,6 +96,8 @@ export interface MicrosoftIdentity {
    * membership alone is never enough.
    */
   emailVerified: boolean
+  /** Which claim the guest check relied on; see {@link MicrosoftGuestDetection}. */
+  guestDetection: MicrosoftGuestDetection
   name?: string
   /** Stable identity key: `<tid>.<oid>`. Never the email address. */
   providerId: string
@@ -118,6 +147,78 @@ function safeEqual(a: string, b: string): boolean {
   return left.length === right.length && timingSafeEqual(left, right)
 }
 
+const IDP_HOSTS = new Set(['login.microsoftonline.com', 'login.windows.net', 'sts.windows.net'])
+
+/**
+ * Whether the `idp` claim names the token's own tenant. Per the ID token claims
+ * reference `idp` equals `iss` unless the account is not in the issuer's tenant
+ * (guests). Equality with `iss` is the primary test; as the v2.0 issuer is
+ * `https://login.microsoftonline.com/<tid>/v2.0` while an `idp` may be written
+ * in the older `https://sts.windows.net/<tid>/` form, a Microsoft STS URL whose
+ * first path segment is the token's `tid` is also the same tenant. Anything
+ * else (`live.com`, another tenant, an unparseable value) is a different
+ * identity provider: fail closed.
+ */
+function idpIsOwnTenant(idp: unknown, issuer: string, tid: string): boolean {
+  if (typeof idp !== 'string' || !idp) {
+    return false
+  }
+
+  if (idp === issuer) {
+    return true
+  }
+
+  try {
+    const url = new URL(idp)
+    const first = url.pathname.split('/').filter(Boolean)[0]
+
+    return (
+      url.protocol === 'https:' &&
+      IDP_HOSTS.has(url.hostname.toLowerCase()) &&
+      first !== undefined &&
+      first.toLowerCase() === tid.toLowerCase()
+    )
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Guest classification, fail closed. Sources: Microsoft Learn, optional claims
+ * reference (`acct`: "If the user is a member of the tenant, the value is 0. If
+ * they're a guest, the value is 1") and ID token claims reference (`idp`, see
+ * {@link idpIsOwnTenant}).
+ *
+ * - `acct` present and not `0`: guest (a value other than 0 is never a member).
+ * - `idp` present and not the token's own tenant: guest, also when `acct` is 0.
+ * - Otherwise `acct` 0 (member) or `idp` equal to the issuer (member).
+ * - Neither claim: undetermined. `acct` is optional and `idp` is not always
+ *   emitted, so such a token is not provably a guest and is not rejected; the
+ *   caller warns instead of claiming protection.
+ */
+function classifyGuest(
+  payload: JWTPayload,
+  tid: string,
+): { detectedBy?: 'acct' | 'idp'; guest: boolean; method: MicrosoftGuestDetection } {
+  const hasAcct = payload.acct !== undefined
+  const hasIdp = payload.idp !== undefined
+  const memberAcct = payload.acct === 0 || payload.acct === '0'
+
+  if (hasAcct && !memberAcct) {
+    return { detectedBy: 'acct', guest: true, method: 'acct' }
+  }
+
+  if (hasIdp && !idpIsOwnTenant(payload.idp, String(payload.iss), tid)) {
+    return { detectedBy: 'idp', guest: true, method: hasAcct ? 'acct' : 'idp' }
+  }
+
+  if (hasAcct) {
+    return { guest: false, method: 'acct' }
+  }
+
+  return { guest: false, method: hasIdp ? 'idp' : 'undetermined' }
+}
+
 function stringClaim(payload: JWTPayload, name: string): string | undefined {
   const value = payload[name]
   return typeof value === 'string' && value ? value : undefined
@@ -133,15 +234,15 @@ function stringClaim(payload: JWTPayload, name: string): string | undefined {
  * GUID, or for a domain-configured tenant it must be a GUID that is not the
  * personal-account tenant.
  *
- * B2B guests: the optional claim `acct` is `0` for a member of the tenant and
- * `1` for a guest (optional-claims-reference, "acct"). Guests are rejected
- * unless `allowGuests` is set. The claim is optional and must be added to the
- * ID token in the app registration; without it a guest cannot be told apart.
+ * B2B guests are rejected unless `allowGuests` is set: `acct` is `1` for a
+ * guest (optional claim), and `idp` differs from the issuer's tenant for a
+ * guest (see `classifyGuest`). A token with neither claim cannot be classified;
+ * it is accepted and reported as `guestDetection: 'undetermined'`.
  *
  * Throws on any failure; callers must treat that as a failed login.
  */
 export async function verifyMicrosoftIdToken(args: {
-  /** Accept B2B guest accounts (`acct` claim `1`). Default: reject them. */
+  /** Accept B2B guest accounts (`acct` claim `1`, or a foreign `idp`). Default: reject them. */
   allowGuests?: boolean
   clientId: string
   expectedNonce: string
@@ -199,11 +300,10 @@ export async function verifyMicrosoftIdToken(args: {
     throw new Error('ID token has no valid tid/oid')
   }
 
-  // `acct`: 0 = member of the tenant, 1 = guest. Microsoft Learn, "Optional
-  // claims reference": https://learn.microsoft.com/entra/identity-platform/optional-claims-reference
-  // Tolerate a string "1" defensively.
-  if (!args.allowGuests && (payload.acct === 1 || payload.acct === '1')) {
-    throw new Error('ID token is from a B2B guest account (acct=1); set allowGuests to accept')
+  const guest = classifyGuest(payload, tidClaim)
+
+  if (guest.guest && !args.allowGuests) {
+    throw new MicrosoftGuestNotAllowedError(guest.detectedBy ?? 'acct')
   }
 
   const email = stringClaim(payload, 'email')
@@ -218,6 +318,7 @@ export async function verifyMicrosoftIdToken(args: {
     },
     email,
     emailVerified: email !== undefined && payload.xms_edov === true,
+    guestDetection: guest.method,
     providerId: `${tid.toLowerCase()}.${oid.toLowerCase()}`,
   }
 }

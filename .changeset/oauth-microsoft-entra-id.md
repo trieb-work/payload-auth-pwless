@@ -11,8 +11,13 @@ are unchanged. The Microsoft e-mail is trusted only with the `xms_edov` optional
 claim, the global `oauth.linkByEmail` does not apply to Microsoft, and a linked
 identity signs in without an `email` claim.
 
-B2B guest accounts (ID token claim `acct` = `1`) are rejected unless
-`oauth.providers.microsoft.allowGuests: true`. Failed logins with
-`email_missing` / `email_unverified` log which claim names were present (never
-values), and a linked identity's access rules use the stored account e-mail
-unless the provider verified its address.
+B2B guest accounts are rejected unless
+`oauth.providers.microsoft.allowGuests: true` (failure code `guest_not_allowed`,
+logged at warn level). A guest is detected, fail closed, by the optional ID
+token claim `acct` (anything but `0`) or by an `idp` claim that names another
+tenant or identity provider than the token's own tenant. A token with neither
+claim cannot be classified: it is accepted and a warning is logged once; add the
+`acct` optional claim for reliable detection. Failed logins with `email_missing`
+/ `email_unverified` log which claim names were present (never values) and a
+`reason`, and a linked identity's access rules use the stored account e-mail
+unless the provider verified its address (`xms_edov`).

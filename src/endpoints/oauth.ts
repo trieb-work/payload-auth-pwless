@@ -12,6 +12,7 @@ import { asLoosePayload } from '../utilities/loosePayload.js'
 import {
   deriveOidcNonce,
   microsoftAuthorizationUrl,
+  MicrosoftGuestNotAllowedError,
   microsoftTokenUrl,
   verifyMicrosoftIdToken,
 } from '../utilities/microsoftIdToken.js'
@@ -242,6 +243,9 @@ function createPkcePair(): { challenge: string; verifier: string } {
   return { challenge, verifier }
 }
 
+/** Plugin configurations that already got the "guests undetectable" warning. */
+const guestDetectionWarned = new WeakSet<object>()
+
 /**
  * Creates the OAuth endpoints:
  * - GET /api/auth/oauth/:provider           — redirects to the provider
@@ -450,6 +454,16 @@ export function createOAuthEndpoints(options: ResolvedAuthPluginOptions): Endpoi
               tenantId: config.oidcTenantId,
             })
 
+            if (identity.guestDetection === 'undetermined' && !config.allowGuests) {
+              if (!guestDetectionWarned.has(options)) {
+                guestDetectionWarned.add(options)
+                payload.logger.warn(
+                  { provider },
+                  'Microsoft ID token carries neither the "acct" nor the "idp" claim: B2B guests cannot be told apart from tenant members and are NOT rejected. Add the optional claim "acct" to the ID token in the app registration (Token configuration) to enable guest rejection.',
+                )
+              }
+            }
+
             profile = {
               name: identity.name,
               claimPresence: { ...identity.claimPresence },
@@ -498,10 +512,25 @@ export function createOAuthEndpoints(options: ResolvedAuthPluginOptions): Endpoi
             : profileEmail
 
           if (!resolvedEmail) {
-            payload.logger.warn(
-              { claims: profile.claimPresence, provider },
-              'OAuth profile without email rejected',
-            )
+            if (bySocial.docs[0] && profileEmail) {
+              // The identity is linked, but the local account has no stored
+              // address and the provider's address is unverified, so it must
+              // not feed the access rules. Not a missing claim.
+              payload.logger.warn(
+                {
+                  claims: profile.claimPresence,
+                  provider,
+                  reason: 'linked_user_without_stored_email_and_unverified_provider_email',
+                  userId: String(bySocial.docs[0].id),
+                },
+                'OAuth login rejected: the linked account has no stored email and the provider email is unverified',
+              )
+            } else {
+              payload.logger.warn(
+                { claims: profile.claimPresence, provider, reason: 'provider_email_missing' },
+                'OAuth profile without email rejected',
+              )
+            }
             return failureRedirect(req, 'email_missing')
           }
 
@@ -729,6 +758,14 @@ export function createOAuthEndpoints(options: ResolvedAuthPluginOptions): Endpoi
 
           return new Response(null, { headers, status: 302 })
         } catch (error) {
+          if (error instanceof MicrosoftGuestNotAllowedError) {
+            payload.logger.warn(
+              { detectedBy: error.detectedBy, provider },
+              'OAuth login rejected: B2B guest account (set allowGuests to accept guests)',
+            )
+            return failureRedirect(req, 'guest_not_allowed')
+          }
+
           payload.logger.error({ err: error, provider }, 'OAuth callback failed')
           return failureRedirect(req, 'oauth_failed')
         }

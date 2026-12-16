@@ -737,8 +737,9 @@ oauth: {
    `MICROSOFT_OAUTH_CLIENT_ID` and `MICROSOFT_OAUTH_TENANT_ID`.
 6. Optional, only for the `xms_edov` rule below: _Token configuration_, add the
    optional claim `xms_edov` to the **ID token**.
-7. Recommended: add the optional claim `acct` to the **ID token** so that B2B
-   guests can be recognised and rejected (see _Guest accounts_ below).
+7. Strongly recommended: add the optional claim `acct` to the **ID token**.
+   Without it, guest rejection cannot be guaranteed (see _Guest accounts_
+   below).
 
 | Env var                         | Purpose                                     |
 | ------------------------------- | ------------------------------------------- |
@@ -764,7 +765,8 @@ against the tenant's published keys, `iss` =
 `https://login.microsoftonline.com/<tid>/v2.0`, `aud` = your client ID,
 `exp`/`nbf` (60 s tolerance), `tid` (equal to the configured GUID, never the
 personal-account tenant), and the OpenID Connect `nonce`, which is derived from
-the browser-bound state nonce. Any failure is a plain `oauth_failed` redirect.
+the browser-bound state nonce. Any failure is a plain `oauth_failed` redirect (a
+rejected B2B guest gets `guest_not_allowed`, see _Guest accounts_).
 
 **Identity and e-mail.** Accounts are linked by the stable `<tid>.<oid>`
 identity, never by e-mail. For matching and for the access rules the plugin uses
@@ -772,11 +774,14 @@ only the `email` claim. It does **not** fall back to `preferred_username` or
 `upn`: Microsoft documents them as mutable and not suitable for authorization.
 Microsoft documents the `email` claim the same way ("not guaranteed to be
 correct", mutable, never for authorization), so the plugin treats it as
-**unverified** unless the token carries the optional claim `xms_edov: true` (the
-tenant verified that the address's domain belongs to it). Tenant membership
-alone is **not** enough, also not with a GUID-pinned tenant: an administrator
-can set a member's `mail` to any address. Enable the `xms_edov` optional claim
-(registration step 6) if you want to link or create accounts.
+**unverified** unless the token carries the optional claim `xms_edov: true`. Per
+the
+[optional claims reference](https://learn.microsoft.com/entra/identity-platform/optional-claims-reference)
+`xms_edov` is a boolean that is only returned when the `email` claim is present;
+its value says whether the owner of the address's domain was verified. Tenant
+membership alone is **not** enough, also not with a GUID-pinned tenant: an
+administrator can set a member's `mail` to any address. Enable the `xms_edov`
+optional claim (registration step 6) if you want to link or create accounts.
 
 The verified flag gates linking by e-mail **and** `oauth.autoCreateUsers`; the
 access rules (`access.allowedDomains` etc.) run against the same address.
@@ -793,18 +798,42 @@ For a login that matches an already linked identity, the access rules use the
 (`xms_edov: true`). An unverified `email` claim never changes what the access
 rules see.
 
-**Guest accounts.** B2B guests of your tenant are **rejected by default**
-(`oauth.providers.microsoft.allowGuests: false`). Microsoft documents the
-optional claim `acct` as `0` for a member of the tenant and `1` for a guest
-([optional claims reference](https://learn.microsoft.com/entra/identity-platform/optional-claims-reference)).
-The claim is optional: add `acct` to the ID token (registration step 7),
-otherwise guests cannot be told apart and are not rejected. Set
-`allowGuests: true` to accept them. A rejected guest gets the generic
-`oauth_failed` redirect.
+**Guest accounts.** B2B guests are **rejected by default**
+(`oauth.providers.microsoft.allowGuests: false`; set `true` to accept them).
+With `allowGuests` off, the plugin treats a token as a guest (fail closed) when
+
+- the optional claim `acct` is present and not `0` (Microsoft: `0` for a member
+  of the tenant, `1` for a guest), **or**
+- the `idp` claim is present and does not name the token's own tenant. Per the
+  [ID token claims reference](https://learn.microsoft.com/entra/identity-platform/id-token-claims-reference)
+  `idp` is identical to `iss` unless the account is not in the issuer's tenant
+  (guests, or personal accounts such as `live.com`); if `idp` is absent, `iss`
+  applies. The plugin accepts `idp` equal to the issuer, or a Microsoft STS URL
+  (e.g. `https://sts.windows.net/<tid>/`) for the token's own `tid`; anything
+  else is a guest.
+
+**`acct` is required for reliable detection.** Microsoft only emits `idp` for
+guests in some scenarios ("emitted in federated domain scenarios involving
+guests users and should always be sent in managed domain scenarios"), so a token
+with neither `acct` nor `idp` cannot be classified. Such a login is
+**accepted**, and the plugin logs a warning once per process on the first such
+login ("neither the acct nor the idp claim ... guests are NOT rejected"). Add
+`acct` to the ID token (registration step 7) so that guest rejection is
+dependable; do not rely on it otherwise. Combine it with the access rules
+(`access.allowedDomains` etc.) when guests must never get in.
+
+A rejected guest is redirected to `/login?error=guest_not_allowed` (the login
+form shows its generic error text) and the plugin logs a warning (not an error)
+with how the guest was detected (`acct` or `idp`), never claim values.
 
 **Troubleshooting `email_missing` / `email_unverified`.** On these failures the
 plugin logs which relevant claims the ID token carried, as names only
-(`hasEmail`, `hasXmsEdov`, `hasAcct`, `hasIdp`), never claim values.
+(`hasEmail`, `hasXmsEdov`, `hasAcct`, `hasIdp`), never claim values, plus a
+`reason`: `provider_email_missing` (the token has no `email` claim), or
+`linked_user_without_stored_email_and_unverified_provider_email` (the identity
+is linked, but the local account has no stored e-mail and the token's address is
+unverified, so it is not used; set the e-mail on the local account or enable
+`xms_edov`). Both end in the `email_missing` redirect.
 
 - `hasEmail: false`: the Entra user has no `mail` attribute (no mailbox). The
   `email` claim is only issued when the user has one; set it on the user in

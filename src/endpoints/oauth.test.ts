@@ -694,6 +694,7 @@ describe('Microsoft (Entra ID) provider', () => {
   }) {
     const { endpoints, payload, response: start, store } = await initiate(args.options)
     const warn = vi.spyOn(payload.logger, 'warn')
+    const errorLog = vi.spyOn(payload.logger, 'error')
     const location = new URL(start.headers.get('Location')!)
     const state = location.searchParams.get('state')!
     const token =
@@ -736,7 +737,7 @@ describe('Microsoft (Entra ID) provider', () => {
 
     const response = await endpoints[1].handler(callbackReq)
 
-    return { fetchMock, response, store, warn }
+    return { errorLog, fetchMock, response, store, warn }
   }
 
   const sessionCookie = (response: Response) =>
@@ -934,7 +935,7 @@ describe('Microsoft (Entra ID) provider', () => {
 
       const guest = await runCallback({
         claims: { idp: 'https://sts.windows.net/other/' },
-        options: msOptions({ linkByEmail: true }, {}, access),
+        options: msOptions({ allowGuests: true, linkByEmail: true }, {}, access),
         users: [{ ...existing }],
       })
       expect(sessionCookie(guest.response)).toBe(false)
@@ -991,6 +992,23 @@ describe('Microsoft (Entra ID) provider', () => {
   })
 
   describe('diagnostics', () => {
+    it('logs a distinct reason when a linked user has no stored email and the provider email is unverified', async () => {
+      const { response, warn } = await runCallback({
+        options: msOptions({}, {}, { access: { allowedRoles: ['admin'] } }),
+        users: [{ ...linked, email: undefined }],
+      })
+
+      expect(response.headers.get('Location')).toContain('error=email_missing')
+      const call = warn.mock.calls.find((c) => String(c[1]).includes('no stored email'))
+      expect(call?.[0]).toMatchObject({
+        reason: 'linked_user_without_stored_email_and_unverified_provider_email',
+      })
+      expect(warn.mock.calls.some((c) => c[1] === 'OAuth profile without email rejected')).toBe(
+        false,
+      )
+      expect(JSON.stringify(warn.mock.calls)).not.toContain('member@example.com')
+    })
+
     it('logs claim names, never values, for email_missing', async () => {
       const { response, warn } = await runCallback({
         claims: { name: 'Secret Name', email: undefined },
@@ -1003,6 +1021,7 @@ describe('Microsoft (Entra ID) provider', () => {
       expect(call?.[0]).toMatchObject({
         claims: { hasAcct: false, hasEmail: false, hasIdp: false, hasXmsEdov: false },
         provider: 'microsoft',
+        reason: 'provider_email_missing',
       })
       expect(JSON.stringify(warn.mock.calls)).not.toContain('Secret Name')
       expect(JSON.stringify(warn.mock.calls)).not.toContain(OID)
@@ -1034,8 +1053,68 @@ describe('Microsoft (Entra ID) provider', () => {
         users: [{ ...linked }],
       })
 
-      expect(response.headers.get('Location')).toContain('error=oauth_failed')
+      expect(response.headers.get('Location')).toContain('error=guest_not_allowed')
       expect(sessionCookie(response)).toBe(false)
+    })
+
+    it('rejects a guest with a dedicated code, logged at warn level, not error', async () => {
+      const { errorLog, response, warn } = await runCallback({
+        claims: { acct: 1 },
+        options: msOptions({}, {}, access),
+        users: [{ ...linked }],
+      })
+
+      expect(response.headers.get('Location')).toContain('error=guest_not_allowed')
+      expect(warn.mock.calls.some((c) => String(c[1]).includes('B2B guest'))).toBe(true)
+      expect(errorLog).not.toHaveBeenCalled()
+      expect(JSON.stringify(warn.mock.calls)).not.toContain('member@example.com')
+    })
+
+    it('rejects a guest without acct when idp names another tenant', async () => {
+      const { response } = await runCallback({
+        claims: { idp: 'https://sts.windows.net/99999999-8888-7777-6666-555555555555/' },
+        options: msOptions({}, {}, access),
+        users: [{ ...linked }],
+      })
+
+      expect(response.headers.get('Location')).toContain('error=guest_not_allowed')
+      expect(sessionCookie(response)).toBe(false)
+    })
+
+    it('accepts an idp-flagged guest with allowGuests: true', async () => {
+      const { response } = await runCallback({
+        claims: { idp: 'live.com' },
+        options: msOptions({ allowGuests: true }, {}, access),
+        users: [{ ...linked }],
+      })
+
+      expect(sessionCookie(response)).toBe(true)
+    })
+
+    it('warns once that guests cannot be detected when neither acct nor idp is present', async () => {
+      const options = msOptions({}, {}, access)
+      const first = await runCallback({ options, users: [{ ...linked }] })
+      const second = await runCallback({ options, users: [{ ...linked }] })
+
+      expect(sessionCookie(first.response)).toBe(true)
+      expect(first.warn.mock.calls.filter((c) => String(c[1]).includes('"acct"'))).toHaveLength(1)
+      expect(second.warn.mock.calls.filter((c) => String(c[1]).includes('"acct"'))).toHaveLength(0)
+    })
+
+    it('does not warn about undetectable guests when acct is present or allowGuests is on', async () => {
+      const withAcct = await runCallback({
+        claims: { acct: 0 },
+        options: msOptions({}, {}, access),
+        users: [{ ...linked }],
+      })
+      const allowed = await runCallback({
+        options: msOptions({ allowGuests: true }, {}, access),
+        users: [{ ...linked }],
+      })
+
+      for (const { warn } of [withAcct, allowed]) {
+        expect(warn.mock.calls.some((c) => String(c[1]).includes('"acct"'))).toBe(false)
+      }
     })
 
     it('accepts a guest with allowGuests: true', async () => {

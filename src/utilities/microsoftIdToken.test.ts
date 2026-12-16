@@ -4,6 +4,7 @@ import { beforeAll, describe, expect, it } from 'vitest'
 import {
   deriveOidcNonce,
   microsoftAuthorizationUrl,
+  MicrosoftGuestNotAllowedError,
   microsoftTokenUrl,
   verifyMicrosoftIdToken,
 } from './microsoftIdToken.js'
@@ -163,7 +164,15 @@ describe('verifyMicrosoftIdToken', () => {
 
     it('does not trust the email of a guest even with xms_edov absent', async () => {
       const guest = await sign({ idp: 'https://sts.windows.net/other/' })
-      expect((await verify(guest)).emailVerified).toBe(false)
+      const identity = await verifyMicrosoftIdToken({
+        allowGuests: true,
+        clientId: CLIENT_ID,
+        expectedNonce: NONCE,
+        idToken: guest,
+        keySet,
+        tenantId: TENANT,
+      })
+      expect(identity.emailVerified).toBe(false)
     })
 
     it('never falls back to preferred_username or upn', async () => {
@@ -191,6 +200,16 @@ describe('verifyMicrosoftIdToken', () => {
 
   it('rejects B2B guests (acct = 1) by default and accepts them with allowGuests', async () => {
     await expect(verify(await sign({ acct: 1 }))).rejects.toThrow(/guest/)
+    await expect(verify(await sign({ acct: 1 }))).rejects.toBeInstanceOf(
+      MicrosoftGuestNotAllowedError,
+    )
+    await expect(verify(await sign({ acct: '1' }))).rejects.toBeInstanceOf(
+      MicrosoftGuestNotAllowedError,
+    )
+    // Any acct value other than 0 is not a member: fail closed.
+    await expect(verify(await sign({ acct: 2 }))).rejects.toBeInstanceOf(
+      MicrosoftGuestNotAllowedError,
+    )
 
     const identity = await verifyMicrosoftIdToken({
       allowGuests: true,
@@ -206,6 +225,56 @@ describe('verifyMicrosoftIdToken', () => {
   it('accepts members (acct = 0) and tokens without acct', async () => {
     await expect(verify(await sign({ acct: 0 }))).resolves.toBeTruthy()
     await expect(verify(await sign())).resolves.toBeTruthy()
+  })
+
+  describe('guest detection via idp', () => {
+    const allow = async (claims: Record<string, unknown>) =>
+      verifyMicrosoftIdToken({
+        allowGuests: true,
+        clientId: CLIENT_ID,
+        expectedNonce: NONCE,
+        idToken: await sign(claims),
+        keySet,
+        tenantId: TENANT,
+      })
+
+    it('rejects an idp that names another tenant, live.com or garbage', async () => {
+      for (const idp of [
+        `https://sts.windows.net/${OTHER_TENANT}/`,
+        `https://login.microsoftonline.com/${OTHER_TENANT}/v2.0`,
+        'live.com',
+        'not a url',
+        `https://evil.example/${TENANT}/`,
+        `http://sts.windows.net/${TENANT}/`,
+      ]) {
+        const error = await verify(await sign({ idp })).catch((e: unknown) => e)
+        expect(error).toBeInstanceOf(MicrosoftGuestNotAllowedError)
+        expect((error as MicrosoftGuestNotAllowedError).detectedBy).toBe('idp')
+      }
+    })
+
+    it('rejects a foreign idp even when acct claims membership', async () => {
+      await expect(verify(await sign({ acct: 0, idp: 'live.com' }))).rejects.toBeInstanceOf(
+        MicrosoftGuestNotAllowedError,
+      )
+    })
+
+    it('accepts an idp equal to the v2.0 issuer or the same tenant in sts form', async () => {
+      const v2 = `https://login.microsoftonline.com/${TENANT}/v2.0`
+      const sts = `https://sts.windows.net/${TENANT.toUpperCase()}/`
+
+      expect((await verify(await sign({ idp: v2 }))).guestDetection).toBe('idp')
+      expect((await verify(await sign({ idp: sts }))).guestDetection).toBe('idp')
+    })
+
+    it('accepts a flagged guest with allowGuests', async () => {
+      await expect(allow({ idp: 'live.com' })).resolves.toBeTruthy()
+    })
+
+    it('reports how the guest check was decided', async () => {
+      expect((await verify(await sign({ acct: 0 }))).guestDetection).toBe('acct')
+      expect((await verify(await sign())).guestDetection).toBe('undetermined')
+    })
   })
 
   it('reports which claims were present, without values', async () => {
