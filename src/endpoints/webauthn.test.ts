@@ -745,6 +745,19 @@ describe('passkey management', () => {
     expect(h.store['webauthn-credentials']).toHaveLength(0)
   })
 
+  it('answers 404 for an unknown credential id on rename and delete', async () => {
+    const h = harness()
+    const handlers = endpoints()
+
+    const renamed = await handlers.renameCredential(
+      request(h, { body: { deviceName: 'Office PC' }, routeParams: { id: 'missing' } }),
+    )
+    const deleted = await handlers.deleteCredential(request(h, { routeParams: { id: 'missing' } }))
+
+    expect(renamed.status).toBe(404)
+    expect(deleted.status).toBe(404)
+  })
+
   it('renames an owned credential', async () => {
     const h = harness()
     h.store['webauthn-credentials'].push({
