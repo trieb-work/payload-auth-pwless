@@ -95,7 +95,7 @@
     "jose": "^6.0.10"
   },
   "devDependencies": {
-    "@changesets/cli": "^2.29.8",
+    "@changesets/cli": "^3.1.0",
     "@eslint/eslintrc": "^3.2.0",
     "@payloadcms/db-mongodb": "3.82.1",
     "@payloadcms/eslint-config": "3.28.0",
