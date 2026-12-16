@@ -213,15 +213,17 @@ button per configured provider automatically.
   rejected with `?error=email_unverified`.
 - `oauth.allowUser` runs for a brand-new account (with `user = { email }`)
   before it is created, and again for the resolved user before a session is
-  issued, so a denied login never leaves an account behind.
+  issued, so a denied login never leaves an account behind. Distinguish the two
+  calls by the presence of `user.id` (absent for the prospective user), and keep
+  the guard side-effect free.
 - PKCE (`S256`) is used where the provider supports it. The `code_verifier` is
   carried in the signed but not encrypted `state` JWT, so it is readable by
   anyone who sees the callback URL; the protection against a stolen code comes
   from the provider's `client_secret` requirement and the nonce cookie that
   binds the `state` to the initiating browser.
-- **Upgrade note (Facebook):** Facebook returns no `email_verified` claim, so
-  its profiles are now treated as `emailVerified = false`. Facebook logins can
-  no longer create accounts or link by email; only identities already stored in
+- **Breaking (Facebook):** Facebook returns no `email_verified` claim, so its
+  profiles are now treated as `emailVerified = false`. Facebook logins can no
+  longer create accounts or link by email; only identities already stored in
   `socialAccounts` can sign in. Previously (v0.2.0) the email was assumed
   verified.
 - New users are created automatically on first login; existing users are matched
