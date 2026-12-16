@@ -273,10 +273,21 @@ const guestDetectionWarned = new WeakSet<object>()
 export function createOAuthEndpoints(options: ResolvedAuthPluginOptions): Endpoint[] {
   const contextNames = Object.keys(options.contexts)
 
-  function failureRedirect(req: PayloadRequest, error: string): Response {
-    return redirectResponse(`${resolveTrustedOrigin(req, options)}/login?error=${error}`, [
-      buildExpiredStateCookie(options),
-    ])
+  /**
+   * Redirects to the login page with an error code. The state cookie is expired
+   * by default; pass `keepStateCookie` for failures that are reported *before*
+   * the state was verified (see the callback), where the request is not proven
+   * to belong to the in-progress login.
+   */
+  function failureRedirect(
+    req: PayloadRequest,
+    error: string,
+    { keepStateCookie = false }: { keepStateCookie?: boolean } = {},
+  ): Response {
+    return redirectResponse(
+      `${resolveTrustedOrigin(req, options)}/login?error=${error}`,
+      keepStateCookie ? [] : [buildExpiredStateCookie(options)],
+    )
   }
 
   return [
@@ -367,13 +378,21 @@ export function createOAuthEndpoints(options: ResolvedAuthPluginOptions): Endpoi
         const state = url.searchParams.get('state')
         const error = url.searchParams.get('error')
 
+        // These two branches run before the state is verified, so anyone can
+        // reach them with a crafted link (`?error=x`, or no params at all). They
+        // must not expire the state cookie: a victim who follows such a link
+        // while a login is in progress would otherwise lose the nonce and see
+        // the genuine callback fail. Keeping it is harmless: the cookie is
+        // HttpOnly, path-scoped, expires after OAUTH_STATE_TTL_SECONDS, is
+        // overwritten by the next authorize request and is useless without a
+        // validly signed state.
         if (error) {
           payload.logger.warn({ error, provider }, 'OAuth error from provider')
-          return failureRedirect(req, 'oauth_failed')
+          return failureRedirect(req, 'oauth_failed', { keepStateCookie: true })
         }
 
         if (!code || !state) {
-          return failureRedirect(req, 'missing_params')
+          return failureRedirect(req, 'missing_params', { keepStateCookie: true })
         }
 
         let stateData: {
@@ -723,10 +742,16 @@ export function createOAuthEndpoints(options: ResolvedAuthPluginOptions): Endpoi
             )
           }
 
+          // Internal read of the account that just signed in. Local API reads
+          // already default to `overrideAccess: true`; it is stated explicitly so
+          // a collection-level `read` rule can never break a completed login.
+          // A missing document throws (`disableErrors` is off), which the
+          // surrounding catch turns into an `oauth_failed` redirect.
           const refreshedUser = await asLoosePayload(payload).findByID({
             id: String(user.id),
             collection: options.usersSlug,
             depth: 0,
+            overrideAccess: true,
           })
 
           const needsOnboarding =

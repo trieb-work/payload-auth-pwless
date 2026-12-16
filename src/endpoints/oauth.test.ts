@@ -260,6 +260,30 @@ describe('createOAuthEndpoints', () => {
       expect(response.status).toBe(302)
       expect(response.headers.get('Location')).toContain('error=oauth_failed')
     })
+
+    it('does not expire the state cookie on unverified error/missing_params callbacks', async () => {
+      const handler = createOAuthEndpoints(mockOptions)[1].handler
+
+      for (const query of ['?error=access_denied', '']) {
+        const response = await handler(
+          makeReq(`http://localhost:3006/api/auth/oauth/google/callback${query}`),
+        )
+        expect(response.status).toBe(302)
+        expect(response.headers.getSetCookie()).toEqual([])
+      }
+    })
+
+    it('still expires the state cookie once the state was seen and rejected', async () => {
+      const handler = createOAuthEndpoints(mockOptions)[1].handler
+      const response = await handler(
+        makeReq('http://localhost:3006/api/auth/oauth/google/callback?code=x&state=garbage'),
+      )
+
+      expect(response.headers.get('Location')).toContain('error=invalid_state')
+      expect(
+        response.headers.getSetCookie().some((c) => c.startsWith('payload-auth-oauth-state=;')),
+      ).toBe(true)
+    })
   })
 })
 
@@ -277,6 +301,7 @@ describe('OAuth account creation hardening', () => {
     users?: Record<string, unknown>[]
   }) {
     const { payload, store } = createMockPayload()
+    vi.spyOn(payload, 'findByID')
 
     if (args.spyOnLogger) {
       for (const level of ['error', 'info', 'warn'] as const) {
@@ -344,6 +369,20 @@ describe('OAuth account creation hardening', () => {
     expect(response.headers.get('Location')).toContain('/admin')
     expect(store.users).toHaveLength(1)
     expect(store.users[0].email).toBe('new@example.com')
+  })
+
+  it('reads the signed-in account with overrideAccess so a read rule cannot break the login', async () => {
+    const { payload, response } = await runCallback({
+      options: optionsWithOAuth({ access: { allowAllExistingUsers: true } }),
+      profile: { name: 'New Person', email: 'new@example.com', email_verified: true, sub: 'sub-9' },
+      store: {} as never,
+    })
+
+    expect(response.status).toBe(302)
+    expect(response.headers.get('Location')).not.toContain('error=')
+    expect(payload.findByID).toHaveBeenCalledWith(
+      expect.objectContaining({ collection: 'users', overrideAccess: true }),
+    )
   })
 
   it('never creates an account from an unverified provider email', async () => {
