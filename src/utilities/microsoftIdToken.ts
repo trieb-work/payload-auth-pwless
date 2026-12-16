@@ -18,6 +18,11 @@ import { createRemoteJWKSet, jwtVerify } from 'jose'
  *   signing algorithm RS256. The tenant-specific keys endpoint is used so that
  *   only keys published for the configured tenant are accepted. Apps with a
  *   custom signing key (claims-mapping policy) are not supported.
+ * - Optional claims reference: `xms_edov` (email domain owner verified) and
+ *   `acct` (0 member, 1 guest). `email` is mutable and not for authorization
+ *   (ID token claims reference); `idp` differs from `iss` for guests.
+ *   https://learn.microsoft.com/entra/identity-platform/id-token-claims-reference
+ *   https://learn.microsoft.com/entra/identity-platform/optional-claims-reference
  */
 
 const LOGIN_HOST = 'https://login.microsoftonline.com'
@@ -49,6 +54,11 @@ export function deriveOidcNonce(stateNonce: string): string {
 }
 
 export interface MicrosoftIdentity {
+  /**
+   * Which relevant claims the token carried (names only, never values), for
+   * diagnostics of `email_missing` / `email_unverified` logins.
+   */
+  claimPresence: MicrosoftClaimPresence
   /** The `email` claim, only when present. Never `preferred_username` or `upn`. */
   email?: string
   /**
@@ -62,6 +72,13 @@ export interface MicrosoftIdentity {
   name?: string
   /** Stable identity key: `<tid>.<oid>`. Never the email address. */
   providerId: string
+}
+
+export interface MicrosoftClaimPresence {
+  hasAcct: boolean
+  hasEmail: boolean
+  hasIdp: boolean
+  hasXmsEdov: boolean
 }
 
 type KeySet = Parameters<typeof jwtVerify>[1]
@@ -116,9 +133,16 @@ function stringClaim(payload: JWTPayload, name: string): string | undefined {
  * GUID, or for a domain-configured tenant it must be a GUID that is not the
  * personal-account tenant.
  *
+ * B2B guests: the optional claim `acct` is `0` for a member of the tenant and
+ * `1` for a guest (optional-claims-reference, "acct"). Guests are rejected
+ * unless `allowGuests` is set. The claim is optional and must be added to the
+ * ID token in the app registration; without it a guest cannot be told apart.
+ *
  * Throws on any failure; callers must treat that as a failed login.
  */
 export async function verifyMicrosoftIdToken(args: {
+  /** Accept B2B guest accounts (`acct` claim `1`). Default: reject them. */
+  allowGuests?: boolean
   clientId: string
   expectedNonce: string
   idToken: string
@@ -175,10 +199,23 @@ export async function verifyMicrosoftIdToken(args: {
     throw new Error('ID token has no valid tid/oid')
   }
 
+  // `acct`: 0 = member of the tenant, 1 = guest. Microsoft Learn, "Optional
+  // claims reference": https://learn.microsoft.com/entra/identity-platform/optional-claims-reference
+  // Tolerate a string "1" defensively.
+  if (!args.allowGuests && (payload.acct === 1 || payload.acct === '1')) {
+    throw new Error('ID token is from a B2B guest account (acct=1); set allowGuests to accept')
+  }
+
   const email = stringClaim(payload, 'email')
 
   return {
     name: stringClaim(payload, 'name'),
+    claimPresence: {
+      hasAcct: payload.acct !== undefined,
+      hasEmail: email !== undefined,
+      hasIdp: payload.idp !== undefined,
+      hasXmsEdov: payload.xms_edov !== undefined,
+    },
     email,
     emailVerified: email !== undefined && payload.xms_edov === true,
     providerId: `${tid.toLowerCase()}.${oid.toLowerCase()}`,

@@ -648,6 +648,7 @@ describe('Microsoft (Entra ID) provider', () => {
     users?: Record<string, unknown>[]
   }) {
     const { endpoints, payload, response: start, store } = await initiate(args.options)
+    const warn = vi.spyOn(payload.logger, 'warn')
     const location = new URL(start.headers.get('Location')!)
     const state = location.searchParams.get('state')!
     const token =
@@ -690,7 +691,7 @@ describe('Microsoft (Entra ID) provider', () => {
 
     const response = await endpoints[1].handler(callbackReq)
 
-    return { fetchMock, response, store }
+    return { fetchMock, response, store, warn }
   }
 
   const sessionCookie = (response: Response) =>
@@ -906,6 +907,110 @@ describe('Microsoft (Entra ID) provider', () => {
         users: [{ ...existing }],
       })
       expect(sessionCookie(verified.response)).toBe(true)
+    })
+  })
+
+  describe('linked identity with an unverified provider email', () => {
+    const access = { access: { allowedDomains: ['example.com'] } }
+
+    it('uses the stored account email for access rules, not the unverified claim', async () => {
+      const { response } = await runCallback({
+        claims: { email: 'attacker@evil.test' },
+        options: msOptions({}, {}, access),
+        users: [{ ...linked }],
+      })
+
+      expect(response.headers.get('Location')).not.toContain('error=')
+      expect(sessionCookie(response)).toBe(true)
+    })
+
+    it('does not let an unverified claim bypass a domain rule that the stored email fails', async () => {
+      const { response } = await runCallback({
+        claims: { email: 'member@example.com' },
+        options: msOptions({}, {}, access),
+        users: [{ ...linked, email: 'member@other.test' }],
+      })
+
+      expect(sessionCookie(response)).toBe(false)
+    })
+
+    it('uses the verified provider email (xms_edov) when present', async () => {
+      const { response } = await runCallback({
+        claims: { email: 'member@example.com', xms_edov: true },
+        options: msOptions({}, {}, access),
+        users: [{ ...linked, email: 'member@other.test' }],
+      })
+
+      expect(sessionCookie(response)).toBe(true)
+    })
+  })
+
+  describe('diagnostics', () => {
+    it('logs claim names, never values, for email_missing', async () => {
+      const { response, warn } = await runCallback({
+        claims: { name: 'Secret Name', email: undefined },
+        options: msOptions({}, {}, { access: { allowedRoles: ['admin'] } }),
+        users: [{ ...linked, socialAccounts: [] }],
+      })
+
+      expect(response.headers.get('Location')).toContain('error=email_missing')
+      const call = warn.mock.calls.find((c) => c[1] === 'OAuth profile without email rejected')
+      expect(call?.[0]).toMatchObject({
+        claims: { hasAcct: false, hasEmail: false, hasIdp: false, hasXmsEdov: false },
+        provider: 'microsoft',
+      })
+      expect(JSON.stringify(warn.mock.calls)).not.toContain('Secret Name')
+      expect(JSON.stringify(warn.mock.calls)).not.toContain(OID)
+    })
+
+    it('logs claim names, never values, for email_unverified', async () => {
+      const { response, warn } = await runCallback({
+        options: msOptions({}, { autoCreateUsers: true }, { access: { allowedRoles: ['admin'] } }),
+      })
+
+      expect(response.headers.get('Location')).toContain('error=email_unverified')
+      const call = warn.mock.calls.find((c) =>
+        String(c[1]).includes('provider email is not verified'),
+      )
+      expect(call?.[0]).toMatchObject({
+        claims: { hasEmail: true, hasXmsEdov: false },
+      })
+      expect(JSON.stringify(call?.[0])).not.toContain('member@example.com')
+    })
+  })
+
+  describe('B2B guests (acct claim)', () => {
+    const access = { access: { allowedRoles: ['admin'] } }
+
+    it('rejects a guest (acct = 1) by default', async () => {
+      const { response } = await runCallback({
+        claims: { acct: 1 },
+        options: msOptions({}, {}, access),
+        users: [{ ...linked }],
+      })
+
+      expect(response.headers.get('Location')).toContain('error=oauth_failed')
+      expect(sessionCookie(response)).toBe(false)
+    })
+
+    it('accepts a guest with allowGuests: true', async () => {
+      const { response } = await runCallback({
+        claims: { acct: 1 },
+        options: msOptions({ allowGuests: true }, {}, access),
+        users: [{ ...linked }],
+      })
+
+      expect(sessionCookie(response)).toBe(true)
+    })
+
+    it('accepts a tenant member (acct = 0)', async () => {
+      const { response } = await runCallback({
+        claims: { acct: 0 },
+        options: msOptions({}, {}, access),
+        users: [{ ...linked }],
+      })
+
+      expect(sessionCookie(response)).toBe(true)
     })
   })
 })

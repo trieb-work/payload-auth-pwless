@@ -496,6 +496,12 @@ export interface OAuthProviderCredentials {
  */
 export interface MicrosoftOAuthCredentials extends OAuthProviderCredentials {
   /**
+   * Accept B2B guest accounts (ID token claim `acct` = `1`). Default `false`:
+   * guests are rejected. The `acct` optional claim must be enabled on the ID
+   * token for guests to be recognised.
+   */
+  allowGuests?: boolean
+  /**
    * The directory (tenant) the app is registered in: a tenant ID (GUID) or a
    * verified domain such as `contoso.onmicrosoft.com`. Falls back to
    * `MICROSOFT_OAUTH_TENANT_ID`. The multi-tenant aliases `common`,
@@ -1188,6 +1194,7 @@ export function resolveMicrosoftCredentials(
   }
 
   return {
+    allowGuests: config?.allowGuests === true,
     clientId,
     clientSecret,
     linkByEmail: config?.linkByEmail,

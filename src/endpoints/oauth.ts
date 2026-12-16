@@ -70,6 +70,8 @@ function redirectResponse(location: string, cookies: string[] = []): Response {
  * OAuth provider configuration.
  */
 interface OAuthProviderConfig {
+  /** Microsoft: accept B2B guest accounts. */
+  allowGuests?: boolean
   authorizationUrl: string
   clientId: string
   clientSecret: string
@@ -139,6 +141,7 @@ function getProviderConfig(
         return null
       }
       return {
+        allowGuests: credentials.allowGuests === true,
         authorizationUrl: microsoftAuthorizationUrl(credentials.tenantId),
         clientId: credentials.clientId,
         clientSecret: credentials.clientSecret,
@@ -175,6 +178,8 @@ function linkByEmailEnabled(provider: string, options: ResolvedAuthPluginOptions
 }
 
 interface OAuthProfile {
+  /** Names of relevant claims that were present (diagnostics, no values). */
+  claimPresence?: Record<string, boolean>
   email?: string
   /**
    * Whether the provider *verified* the address. Only a verified address may be
@@ -434,6 +439,7 @@ export function createOAuthEndpoints(options: ResolvedAuthPluginOptions): Endpoi
             }
 
             const identity = await verifyMicrosoftIdToken({
+              allowGuests: config.allowGuests,
               clientId: config.clientId,
               expectedNonce: deriveOidcNonce(stateData.nonce ?? ''),
               idToken: tokenData.id_token,
@@ -442,6 +448,7 @@ export function createOAuthEndpoints(options: ResolvedAuthPluginOptions): Endpoi
 
             profile = {
               name: identity.name,
+              claimPresence: { ...identity.claimPresence },
               email: identity.email,
               emailVerified: identity.emailVerified,
               providerId: identity.providerId,
@@ -472,15 +479,25 @@ export function createOAuthEndpoints(options: ResolvedAuthPluginOptions): Endpoi
             },
           })
 
-          // Without a provider email, the stored address of the linked account
-          // feeds the access rules.
+          // For an already linked identity the stored address feeds the access
+          // rules unless the provider verified its address: an unverified
+          // provider email (e.g. Microsoft `email` without `xms_edov`) is
+          // mutable and must not change what the access rules see.
           const linkedEmail = bySocial.docs[0]?.email
+          const storedEmail =
+            typeof linkedEmail === 'string' && linkedEmail ? linkedEmail : undefined
           const resolvedEmail =
-            profileEmail ??
-            (typeof linkedEmail === 'string' && linkedEmail ? linkedEmail : undefined)
+            bySocial.docs[0] ?
+              profile.emailVerified && profileEmail ?
+                profileEmail
+              : storedEmail
+            : profileEmail
 
           if (!resolvedEmail) {
-            payload.logger.warn({ provider }, 'OAuth profile without email rejected')
+            payload.logger.warn(
+              { claims: profile.claimPresence, provider },
+              'OAuth profile without email rejected',
+            )
             return failureRedirect(req, 'email_missing')
           }
 
@@ -531,7 +548,7 @@ export function createOAuthEndpoints(options: ResolvedAuthPluginOptions): Endpoi
             // that is already linked to that provider identity.
             if (!profile.emailVerified) {
               payload.logger.warn(
-                { emailRef, provider },
+                { claims: profile.claimPresence, emailRef, provider },
                 'OAuth auto-create rejected: provider email is not verified',
               )
               return failureRedirect(req, 'email_unverified')

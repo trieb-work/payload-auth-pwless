@@ -188,4 +188,34 @@ describe('verifyMicrosoftIdToken', () => {
       expect(error.message).not.toContain('secret@example.com')
     })
   })
+
+  it('rejects B2B guests (acct = 1) by default and accepts them with allowGuests', async () => {
+    await expect(verify(await sign({ acct: 1 }))).rejects.toThrow(/guest/)
+
+    const identity = await verifyMicrosoftIdToken({
+      allowGuests: true,
+      clientId: CLIENT_ID,
+      expectedNonce: NONCE,
+      idToken: await sign({ acct: 1 }),
+      keySet,
+      tenantId: TENANT,
+    })
+    expect(identity.providerId).toBe(`${TENANT}.${OID}`)
+  })
+
+  it('accepts members (acct = 0) and tokens without acct', async () => {
+    await expect(verify(await sign({ acct: 0 }))).resolves.toBeTruthy()
+    await expect(verify(await sign())).resolves.toBeTruthy()
+  })
+
+  it('reports which claims were present, without values', async () => {
+    const identity = await verify(await sign({ acct: 0, xms_edov: true }))
+
+    expect(identity.claimPresence).toEqual({
+      hasAcct: true,
+      hasEmail: true,
+      hasIdp: false,
+      hasXmsEdov: true,
+    })
+  })
 })

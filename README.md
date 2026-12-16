@@ -292,7 +292,7 @@ instead (see _Password login_ under Migration).
 | ------------------------------------ | ------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `oauth.providers.google`             | `GOOGLE_OAUTH_CLIENT_ID` / `GOOGLE_OAUTH_CLIENT_SECRET`                                     | `{ clientId, clientSecret }`.                                                                                                                                                                                                              |
 | `oauth.providers.facebook`           | `FACEBOOK_OAUTH_CLIENT_ID` / `FACEBOOK_OAUTH_CLIENT_SECRET`                                 | `{ clientId, clientSecret }`.                                                                                                                                                                                                              |
-| `oauth.providers.microsoft`          | `MICROSOFT_OAUTH_CLIENT_ID` / `MICROSOFT_OAUTH_CLIENT_SECRET` / `MICROSOFT_OAUTH_TENANT_ID` | `{ clientId, clientSecret, tenantId }`. `tenantId` is a tenant ID (GUID, recommended) or a verified tenant domain; `common`, `organizations` and `consumers` are rejected at startup. See _Microsoft Entra ID_ below.                      |
+| `oauth.providers.microsoft`          | `MICROSOFT_OAUTH_CLIENT_ID` / `MICROSOFT_OAUTH_CLIENT_SECRET` / `MICROSOFT_OAUTH_TENANT_ID` | `{ clientId, clientSecret, tenantId, allowGuests? }`. `tenantId` is a tenant ID (GUID, recommended) or a verified tenant domain; `common`, `organizations` and `consumers` are rejected at startup. See _Microsoft Entra ID_ below.        |
 | `oauth.allowUser`                    | –                                                                                           | Extra guard, same shape as `magicLink.allowUser`.                                                                                                                                                                                          |
 | `oauth.autoCreateUsers`              | **`false`**                                                                                 | Create an account for a provider email that has none. Only ever honoured for a **verified** provider email.                                                                                                                                |
 | `oauth.linkByEmail`                  | **`false`**                                                                                 | Attach a provider identity to an **existing** account with the same verified email. Off: only identities that are already linked can sign in. When on, the link is written only after the access rules and `allowUser` accepted the login. |
@@ -718,6 +718,8 @@ oauth: {
    `MICROSOFT_OAUTH_CLIENT_ID` and `MICROSOFT_OAUTH_TENANT_ID`.
 6. Optional, only for the `xms_edov` rule below: _Token configuration_, add the
    optional claim `xms_edov` to the **ID token**.
+7. Recommended: add the optional claim `acct` to the **ID token** so that B2B
+   guests can be recognised and rejected (see _Guest accounts_ below).
 
 | Env var                         | Purpose                                     |
 | ------------------------------- | ------------------------------------------- |
@@ -766,6 +768,32 @@ the token has no `email` claim (the stored address of the account feeds the
 access rules); linking or creating an account needs an `email` claim, so users
 need a mail attribute in Entra first. Unknown users get the same generic
 `not_allowed` redirect as with the other providers.
+
+For a login that matches an already linked identity, the access rules use the
+**stored** e-mail of the local account, unless the token's address is verified
+(`xms_edov: true`). An unverified `email` claim never changes what the access
+rules see.
+
+**Guest accounts.** B2B guests of your tenant are **rejected by default**
+(`oauth.providers.microsoft.allowGuests: false`). Microsoft documents the
+optional claim `acct` as `0` for a member of the tenant and `1` for a guest
+([optional claims reference](https://learn.microsoft.com/entra/identity-platform/optional-claims-reference)).
+The claim is optional: add `acct` to the ID token (registration step 7),
+otherwise guests cannot be told apart and are not rejected. Set
+`allowGuests: true` to accept them. A rejected guest gets the generic
+`oauth_failed` redirect.
+
+**Troubleshooting `email_missing` / `email_unverified`.** On these failures the
+plugin logs which relevant claims the ID token carried, as names only
+(`hasEmail`, `hasXmsEdov`, `hasAcct`, `hasIdp`), never claim values.
+
+- `hasEmail: false`: the Entra user has no `mail` attribute (no mailbox). The
+  `email` claim is only issued when the user has one; set it on the user in
+  Entra. The `email` scope is requested by the plugin.
+- `hasEmail: true, hasXmsEdov: false` with `email_unverified`: the address is
+  treated as unverified. Add the optional claim `xms_edov` to the ID token
+  (Token configuration). Microsoft only returns it when the `email` claim is
+  present and the domain is verified for the tenant.
 
 **Linking by e-mail, per provider.** `oauth.linkByEmail` is global and `false`
 by default. `oauth.providers.<name>.linkByEmail` overrides it per provider. For
