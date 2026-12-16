@@ -354,7 +354,7 @@ export function createMockPayload(args: CreateMockPayloadArgs = {}): {
       const doc = collection(name).find((entry) => String(entry.id) === String(id))
 
       if (!doc) {
-        throw new Error(`Not found: ${name}/${String(id)}`)
+        throw Object.assign(new Error(`Not found: ${name}/${String(id)}`), { status: 404 })
       }
 
       return doc
