@@ -68,9 +68,11 @@ describe('webauthn-credentials field protection', () => {
   })
 
   function field(name: string) {
-    return config.fields.find((entry) => 'name' in entry && entry.name === name) as {
-      access?: { create?: (args: unknown) => boolean; update?: (args: unknown) => boolean }
-    }
+    return config.fields.find((entry) => 'name' in entry && entry.name === name) as
+      | {
+          access?: { create?: (args: unknown) => boolean; update?: (args: unknown) => boolean }
+        }
+      | undefined
   }
 
   it('locks the credential owner, id and public key against REST writes', () => {
@@ -82,13 +84,13 @@ describe('webauthn-credentials field protection', () => {
       'deviceType',
       'backedUp',
     ]) {
-      const access = field(name).access
+      const access = field(name)?.access
       expect(access?.create?.({}), `${name} create`).toBe(false)
       expect(access?.update?.({}), `${name} update`).toBe(false)
     }
   })
 
   it('keeps the user-assigned label writable (rename)', () => {
-    expect(field('deviceName').access?.update).toBeUndefined()
+    expect(field('deviceName')?.access?.update).toBeUndefined()
   })
 })
