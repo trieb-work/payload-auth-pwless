@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
-import { ApiError, listPasskeys, passkeyErrorKey, registerPasskey } from './passkeyClient'
+import { ApiError, listPasskeys, passkeyErrorKey, registerPasskey } from './passkeyClient.js'
 
 vi.mock('@simplewebauthn/browser', () => ({
   startAuthentication: vi.fn(),
