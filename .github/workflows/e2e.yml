@@ -10,8 +10,9 @@
 name: E2E (Playwright)
 
 on:
+  # No base-branch filter: stacked PRs target other PR branches and need CI too.
+  # (`pull_request`, never `pull_request_target`: PR code runs without secrets.)
   pull_request:
-    branches: [main]
   push:
     branches: [main]
 

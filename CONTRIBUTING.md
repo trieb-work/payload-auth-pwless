@@ -185,6 +185,30 @@ Object first, message string second (Pino syntax).
 - Do not re-enable Payload's built-in email+password local strategy
   (`disableLocalStrategy` must remain `true`).
 
+### Supply chain and tooling
+
+- Do not add a dependency without a documented reason in the PR. The plugin
+  keeps a deliberately small runtime surface (`@simplewebauthn/*`, `jose`); a
+  new runtime or dev dependency is a review item of its own, never a drive-by.
+- Install with `pnpm install --frozen-lockfile --ignore-scripts` and let only
+  the packages in `pnpm.onlyBuiltDependencies` run build scripts
+  (`pnpm rebuild`). A lockfile change must match the `package.json` change and
+  must not introduce git or tarball sources.
+- Treat changes to tooling and automation as security-sensitive and call them
+  out in the PR description: `eslint.config.js`, `.swcrc`, the `tsconfig*.json`
+  files, `.husky/`, `.github/` and `package.json` scripts. Workflows must keep
+  using `pull_request` — never `pull_request_target` with a checkout of the PR.
+- Never print, log or commit secrets, `.env` files or tokens.
+
+### The plugin stays generic
+
+- The plugin serves any Payload app. No consumer-specific names, domains,
+  company wording, roles, collection slugs or defaults in code, comments, docs
+  or examples; use neutral placeholders (`example.com`, `Example Inc.`).
+- Hosting-platform specifics (a particular edge's headers, a particular
+  provider) are opt-in configuration documented as an example — never detected
+  from the environment and never a default.
+
 ---
 
 ## Code style

@@ -102,6 +102,15 @@ errors, `.error()` for unexpected failures.
   before being used in a redirect.
 - Keep `disableLocalStrategy: true` — do not re-enable Payload's built-in
   email+password strategy.
+- Do not add a dependency without a documented reason in the PR; install with
+  `pnpm install --frozen-lockfile --ignore-scripts`. Treat changes to
+  `eslint.config.js`, `.swcrc`, `tsconfig*.json`, `.husky/`, `.github/` and
+  `package.json` scripts as security-sensitive and call them out in the PR.
+  Workflows use `pull_request`, never `pull_request_target`.
+- Keep the plugin generic: no consumer-specific names, domains, roles,
+  collection slugs, defaults or wording in code, comments or docs. Platform
+  specifics are opt-in configuration shown as an example, never detected from
+  the environment.
 
 ### 6. Code style
 
