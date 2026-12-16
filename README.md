@@ -282,12 +282,16 @@ automatically (opt out with `adminUI: { enabled: false }`):
 
 - **Magic link login form** (`beforeLogin`) — request a login link by email and
   verify `?token=` links, then redirect into the admin.
-- **Passkey + OAuth login buttons** (`afterLogin`) — "Sign in with Passkey" plus
-  buttons for every configured OAuth provider.
+- **Passkey + OAuth login buttons** (`afterLogin`) — a button per configured
+  OAuth provider, plus "Sign in with Passkey" only when magic links are off (the
+  magic link form already offers the passkey button and autofill). With the
+  defaults (magic links and WebAuthn on) and no OAuth providers, this group is
+  not injected at all.
 - **Passkey management field** — injected into the users collection so every
   user can list, register, and delete their passkeys from their profile.
   Privileged users (see `webauthn.canManageUser`) can view/delete passkeys of
-  other users.
+  other users. If the viewer is not permitted to list a user's passkeys (HTTP
+  403), a neutral hint is shown instead of an error.
 
 ```ts
 authPlugin({

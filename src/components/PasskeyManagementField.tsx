@@ -26,6 +26,11 @@ import {
   renamePasskey,
   supportsPasskeys,
 } from './shared/passkeyClient'
+import {
+  classifyPasskeyLoadError,
+  type PasskeyLoadFailure,
+  passkeyLoadMessage,
+} from './shared/passkeyLoadState'
 import { usePluginT } from './shared/usePluginT'
 
 function formatDate(dateString: null | string | undefined, fallback: string): string {
@@ -63,7 +68,7 @@ export function PasskeyManagementField(props: PasskeyManagementFieldProps) {
 
   const [passkeys, setPasskeys] = useState<PasskeyMetadata[]>([])
   const [loading, setLoading] = useState(true)
-  const [loadFailed, setLoadFailed] = useState(false)
+  const [loadFailure, setLoadFailure] = useState<null | PasskeyLoadFailure>(null)
   const [busy, setBusy] = useState(false)
   const [editingId, setEditingId] = useState<null | string>(null)
   const [draftName, setDraftName] = useState('')
@@ -83,10 +88,10 @@ export function PasskeyManagementField(props: PasskeyManagementFieldProps) {
 
     try {
       setPasskeys(await listPasskeys({ apiBase, userId: targetUserId }))
-      setLoadFailed(false)
-    } catch {
+      setLoadFailure(null)
+    } catch (err) {
       setPasskeys([])
-      setLoadFailed(true)
+      setLoadFailure(classifyPasskeyLoadError(err))
     } finally {
       setLoading(false)
     }
@@ -164,6 +169,7 @@ export function PasskeyManagementField(props: PasskeyManagementFieldProps) {
     )
   }
 
+  const loadMessage = passkeyLoadMessage(loadFailure)
   const canAddPasskey = isOwnProfile && supportsPasskeys()
 
   return (
@@ -172,17 +178,25 @@ export function PasskeyManagementField(props: PasskeyManagementFieldProps) {
         {t('payloadAuthPlugin:passkey.managementHeading')}
       </p>
 
-      {loadFailed && (
+      {loadMessage && (
         <p
-          data-testid="passkey-management-error"
-          role="alert"
-          style={{ color: 'var(--theme-error-500, #e74c3c)', fontSize: '0.875rem' }}
+          data-testid={
+            loadMessage.tone === 'error' ? 'passkey-management-error' : 'passkey-management-hint'
+          }
+          role={loadMessage.tone === 'error' ? 'alert' : undefined}
+          style={{
+            color:
+              loadMessage.tone === 'error' ?
+                'var(--theme-error-500, #e74c3c)'
+              : 'var(--theme-elevation-500, #6B7280)',
+            fontSize: '0.875rem',
+          }}
         >
-          {t('payloadAuthPlugin:passkey.loadFailed')}
+          {t(`payloadAuthPlugin:${loadMessage.key}`)}
         </p>
       )}
 
-      {!loadFailed && passkeys.length === 0 && (
+      {!loadFailure && passkeys.length === 0 && (
         <p style={{ color: 'var(--theme-elevation-500, #6B7280)', fontSize: '0.875rem' }}>
           {t('payloadAuthPlugin:passkey.empty')}
         </p>
