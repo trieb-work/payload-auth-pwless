@@ -209,7 +209,7 @@ function classifyGuest(
   }
 
   if (hasIdp && !idpIsOwnTenant(payload.idp, String(payload.iss), tid)) {
-    return { detectedBy: 'idp', guest: true, method: hasAcct ? 'acct' : 'idp' }
+    return { detectedBy: 'idp', guest: true, method: 'idp' }
   }
 
   if (hasAcct) {

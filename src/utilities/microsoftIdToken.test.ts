@@ -271,6 +271,11 @@ describe('verifyMicrosoftIdToken', () => {
       await expect(allow({ idp: 'live.com' })).resolves.toBeTruthy()
     })
 
+    it('reports idp as the method when a foreign idp decided, even if acct is present', async () => {
+      expect((await allow({ idp: 'live.com' })).guestDetection).toBe('idp')
+      expect((await allow({ acct: 0, idp: 'live.com' })).guestDetection).toBe('idp')
+    })
+
     it('reports how the guest check was decided', async () => {
       expect((await verify(await sign({ acct: 0 }))).guestDetection).toBe('acct')
       expect((await verify(await sign())).guestDetection).toBe('undetermined')
