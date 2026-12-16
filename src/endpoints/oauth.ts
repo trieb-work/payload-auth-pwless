@@ -311,14 +311,16 @@ export function createOAuthEndpoints(options: ResolvedAuthPluginOptions): Endpoi
         const state = url.searchParams.get('state')
         const error = url.searchParams.get('error')
 
-        // These two branches run before the state is verified, so anyone can
-        // reach them with a crafted link (`?error=x`, or no params at all). They
-        // must not expire the state cookie: a victim who follows such a link
-        // while a login is in progress would otherwise lose the nonce and see
-        // the genuine callback fail. Keeping it is harmless: the cookie is
-        // HttpOnly, path-scoped, expires after OAUTH_STATE_TTL_SECONDS, is
-        // overwritten by the next authorize request and is useless without a
-        // validly signed state.
+        // Every rejection up to and including the nonce check runs before the
+        // state is proven to belong to this browser, so anyone can reach it with
+        // a crafted link (`?error=x`, `?code=x&state=garbage`, or a validly signed
+        // state from the attacker's own authorize call). None of them may expire
+        // the state cookie: a victim who follows such a link while a login is in
+        // progress would otherwise lose the nonce and see the genuine callback
+        // fail. Keeping it is harmless: the cookie is HttpOnly, path-scoped,
+        // expires after OAUTH_STATE_TTL_SECONDS, is overwritten by the next
+        // authorize request and is useless without a validly signed state. It is
+        // expired only once the nonce matched.
         if (error) {
           payload.logger.warn({ error, provider }, 'OAuth error from provider')
           return failureRedirect(req, 'oauth_failed', { keepStateCookie: true })
@@ -339,7 +341,7 @@ export function createOAuthEndpoints(options: ResolvedAuthPluginOptions): Endpoi
           const parsed = await verifyOAuthState(state, payload.secret)
 
           if (parsed.provider !== provider) {
-            return failureRedirect(req, 'invalid_state')
+            return failureRedirect(req, 'invalid_state', { keepStateCookie: true })
           }
 
           // The state must belong to this browser.
@@ -348,7 +350,7 @@ export function createOAuthEndpoints(options: ResolvedAuthPluginOptions): Endpoi
               { provider },
               'OAuth callback rejected: state is not bound to this browser',
             )
-            return failureRedirect(req, 'invalid_state')
+            return failureRedirect(req, 'invalid_state', { keepStateCookie: true })
           }
 
           const ctx =
@@ -360,7 +362,7 @@ export function createOAuthEndpoints(options: ResolvedAuthPluginOptions): Endpoi
 
           stateData = { ...parsed, appContext: ctx, returnUrl }
         } catch {
-          return failureRedirect(req, 'invalid_state')
+          return failureRedirect(req, 'invalid_state', { keepStateCookie: true })
         }
 
         try {
