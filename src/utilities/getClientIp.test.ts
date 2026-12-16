@@ -59,6 +59,21 @@ describe('getClientIp', () => {
   })
 })
 
+describe('getClientIp normalisation', () => {
+  it('strips an IPv4 port so it is not part of the rate limit key', () => {
+    expect(getClientIp(mockRequest({ 'x-forwarded-for': '203.0.113.7:4711' }))).toBe('203.0.113.7')
+    expect(getClientIdentifier(mockRequest({ 'x-forwarded-for': '203.0.113.7:1' }))).toBe(
+      getClientIdentifier(mockRequest({ 'x-forwarded-for': '203.0.113.7:2' })),
+    )
+  })
+
+  it('matches configured header names case-insensitively', () => {
+    const req = mockRequest({ 'x-forwarded-for': '203.0.113.1, 203.0.113.2' })
+
+    expect(getClientIp(req, { headers: ['X-Forwarded-For'] })).toBe('203.0.113.2')
+  })
+})
+
 describe('getClientIdentifier', () => {
   it('keys the bucket on the resolved IP address', () => {
     expect(getClientIdentifier(mockRequest({ 'x-forwarded-for': '203.0.113.7' }))).toBe(

@@ -191,9 +191,13 @@ function createPkcePair(): { challenge: string; verifier: string } {
  * - GET /api/auth/oauth/:provider/callback  — handles the callback
  *
  * Hardening over v0.2.0:
- * - PKCE (`S256`) where the provider supports it, and the `code_verifier`
- *   travels inside the signed `state` JWT, so a stolen code cannot be redeemed
- *   by a third party.
+ * - PKCE (`S256`) where the provider supports it. The `code_verifier` travels
+ *   inside the signed (not encrypted) `state` JWT, so anyone who can read the
+ *   state - e.g. from the callback URL - can read the verifier. PKCE therefore
+ *   adds no protection against an attacker who intercepts both `code` and
+ *   `state`; it only binds the code exchange to the request that started it.
+ *   Redeeming a code additionally requires the `client_secret`, and the state
+ *   is bound to the initiating browser by a nonce cookie.
  * - All URLs are built from the trusted origin (allowlist), never from the
  *   request's `Host` header.
  * - No account is created unless `oauth.autoCreateUsers` is explicitly enabled,
@@ -469,6 +473,26 @@ export function createOAuthEndpoints(options: ResolvedAuthPluginOptions): Endpoi
                 'OAuth account creation denied by access rules',
               )
               return failureRedirect(req, 'not_allowed')
+            }
+
+            // `allowUser` must also be able to refuse a brand-new account, so it
+            // runs for the prospective user before anything is persisted.
+            if (options.oauth.allowUser) {
+              const allowedToCreate = await options.oauth.allowUser({
+                context: stateData.appContext,
+                email: normalizedEmail,
+                payload,
+                req,
+                user: { email: normalizedEmail },
+              } satisfies MagicLinkAllowUserArgs)
+
+              if (!allowedToCreate) {
+                payload.logger.warn(
+                  { emailRef, provider },
+                  'OAuth account creation denied by allowUser guard',
+                )
+                return failureRedirect(req, 'not_allowed')
+              }
             }
 
             const data: Record<string, unknown> = {
