@@ -1,6 +1,12 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
-import { ApiError, listPasskeys, passkeyErrorKey, registerPasskey } from './passkeyClient'
+import {
+  ApiError,
+  isNetworkError,
+  listPasskeys,
+  passkeyErrorKey,
+  registerPasskey,
+} from './passkeyClient'
 
 vi.mock('@simplewebauthn/browser', () => ({
   startAuthentication: vi.fn(),
@@ -46,5 +52,18 @@ describe('passkeyClient error codes', () => {
     mockFetch(403, { error: 'Forbidden' })
 
     await expect(listPasskeys({ userId: '1' })).rejects.toMatchObject({ status: 403 })
+  })
+})
+
+describe('isNetworkError', () => {
+  it('recognises a rejected fetch (TypeError) and the ApiError postJson maps it to', () => {
+    expect(isNetworkError(new TypeError('Failed to fetch'))).toBe(true)
+    expect(isNetworkError(new ApiError('network', 0))).toBe(true)
+  })
+
+  it('does not treat server answers or other failures as network errors', () => {
+    expect(isNetworkError(new ApiError('HTTP 500', 500))).toBe(false)
+    expect(isNetworkError(new Error('boom'))).toBe(false)
+    expect(isNetworkError(undefined)).toBe(false)
   })
 })
