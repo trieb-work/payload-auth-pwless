@@ -22,7 +22,7 @@ function makeOptions(
   })
 }
 
-const logger = { error: vi.fn(), info: vi.fn(), warn: vi.fn() }
+const logger = { debug: vi.fn(), error: vi.fn(), info: vi.fn(), warn: vi.fn() }
 
 function makeReq(headers: Record<string, string>, url = 'http://localhost:3006/'): PayloadRequest {
   return {
@@ -35,6 +35,7 @@ function makeReq(headers: Record<string, string>, url = 'http://localhost:3006/'
 beforeEach(() => {
   resetWebAuthnWarnings()
   logger.warn.mockClear()
+  logger.debug.mockClear()
 })
 
 describe('resolveWebAuthnRP — rpID configured', () => {
@@ -108,8 +109,62 @@ describe('resolveWebAuthnRP — warning cache', () => {
       resolveWebAuthnRP(makeReq({ host }, `https://${host}/`), multiHost)
     }
 
+    // Capped: one line per distinct origin up to 20, then silent.
+    expect(logger.warn).toHaveBeenCalledTimes(20)
+    // ...but every occurrence is still available at debug level.
+    expect(logger.debug).toHaveBeenCalledTimes(500)
+  })
+
+  it('warns once per repeated origin and names the origin', () => {
+    const multiHost = makeOptions({
+      allowedOrigins: ['https://example.com'],
+      rpID: 'example.com',
+      serverURL: 'https://example.com',
+    })
+
+    for (let index = 0; index < 5; index++) {
+      resolveWebAuthnRP(makeReq({ host: 'bot.example.net' }, 'https://bot.example.net/'), multiHost)
+    }
+
     expect(logger.warn).toHaveBeenCalledTimes(1)
-    expect(logger.warn.mock.calls[0][0]).not.toContain('attacker-')
+    expect(logger.warn.mock.calls[0][0]).toContain('https://bot.example.net')
+  })
+
+  it('still reports a real misconfiguration after a bot hit', () => {
+    const multiHost = makeOptions({
+      allowedOrigins: ['https://example.com'],
+      rpID: 'example.com',
+      serverURL: 'https://example.com',
+    })
+
+    resolveWebAuthnRP(makeReq({ host: 'bot.example.net' }, 'https://bot.example.net/'), multiHost)
+    resolveWebAuthnRP(makeReq({ host: 'real.other.org' }, 'https://real.other.org/'), multiHost)
+
+    expect(logger.warn).toHaveBeenCalledTimes(2)
+    expect(logger.warn.mock.calls[1][0]).toContain('real.other.org')
+  })
+
+  it('truncates and sanitises long or control-character origins', () => {
+    const multiHost = makeOptions({
+      allowedOrigins: ['https://example.com'],
+      rpID: 'example.com',
+      serverURL: 'https://example.com',
+    })
+    const host = `${'a'.repeat(300)}\nINJECTED.example.net`
+    // Real `Headers` reject control characters; stub `get` to exercise the guard.
+    const req = {
+      headers: { get: (name: string) => (name === 'x-forwarded-host' ? host : null) },
+      payload: { logger },
+      url: 'https://example.com/',
+    } as unknown as PayloadRequest
+
+    resolveWebAuthnRP(req, multiHost)
+
+    const message = logger.warn.mock.calls[0][0] as string
+
+    expect(message).not.toContain('\n')
+    expect(message).not.toContain('INJECTED')
+    expect(message.length).toBeLessThan(500)
   })
 })
 
@@ -158,6 +213,7 @@ describe('resolveWebAuthnRP — no rpID configured', () => {
 
       expect(rpID).toBe('app.example.com')
       expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining('rpID'))
+      expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining('"app.example.com"'))
     } finally {
       // @ts-expect-error restore the test environment
       process.env.NODE_ENV = previous

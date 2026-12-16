@@ -18,14 +18,31 @@ export interface ResolvedWebAuthnRP {
 }
 
 /**
- * Warning reasons already logged, so a log line is not emitted per request.
- * Keyed on a fixed reason, never on request data: the request origin comes from
- * client-controlled headers and would let anonymous callers grow this set and
- * flood the logs.
+ * Warning dedupe state. Keys are a fixed reason, optionally combined with a
+ * sanitised, truncated request origin. The request origin comes from
+ * client-controlled headers, so the number of distinct origin keys is capped:
+ * anonymous callers can never grow this set or the log volume without bound,
+ * while a real misconfiguration is still reported after an earlier bot hit.
+ * Every occurrence is additionally logged at debug level (unbounded state, no
+ * dedupe needed there).
  */
 type WarnReason = 'rpid-fallback-production' | 'rpid-origin-mismatch'
 
+const MAX_WARNED_ORIGINS = 20
+const MAX_LOGGED_ORIGIN_LENGTH = 100
+
 const warnedReasons = new Set<WarnReason>()
+const warnedOrigins = new Set<string>()
+
+/** Makes a client-controlled origin safe and short enough to log. */
+function sanitizeOrigin(origin: string): string {
+  // eslint-disable-next-line no-control-regex -- strip control chars (log injection)
+  const cleaned = origin.replace(/[\u0000-\u001f\u007f]/g, '?')
+
+  return cleaned.length > MAX_LOGGED_ORIGIN_LENGTH ?
+      `${cleaned.slice(0, MAX_LOGGED_ORIGIN_LENGTH)}…`
+    : cleaned
+}
 
 /**
  * True when `host` may be served by a credential scoped to `rpID`: WebAuthn
@@ -106,12 +123,15 @@ export function resolveWebAuthnRP(
     const origin = isUsableOrigin(requestOrigin) ? requestOrigin : (fallback ?? options.serverURL)
 
     if (origin !== requestOrigin || !requestOriginAllowed) {
+      const shownOrigin = sanitizeOrigin(requestOrigin)
+
       warn(
         req,
         'rpid-origin-mismatch',
         `WebAuthn: the rpID "${options.rpID}" does not cover the request origin ` +
-          `(a request origin that is not allowlisted or not under the rpID was received); ` +
+          `"${shownOrigin}" (not allowlisted or not under the rpID); ` +
           `using "${origin}" instead. Add the expected origin to \`allowedOrigins\` or fix \`rpID\`.`,
+        requestOrigin,
       )
     }
 
@@ -125,8 +145,8 @@ export function resolveWebAuthnRP(
       warn(
         req,
         'rpid-fallback-production',
-        'WebAuthn: "rpID" is not configured, falling back to the request hostname ' +
-          'in production. Set "rpID" (and "allowedOrigins") to the ' +
+        `WebAuthn: "rpID" is not configured, falling back to the request hostname ` +
+          `"${requestHost}" in production. Set "rpID" (and "allowedOrigins") to the ` +
           'domain your passkeys are registered for, otherwise passkeys break as soon ' +
           'as the site is reached through another host (e.g. apex vs. www).',
       )
@@ -138,15 +158,33 @@ export function resolveWebAuthnRP(
   return { origin: options.serverURL, rpID: options.rpID, usedFallbackRpID: true }
 }
 
-function warn(req: PayloadRequest, reason: WarnReason, message: string): void {
-  const logger = (req as { payload?: { logger?: { warn?: (message: string) => void } } }).payload
-    ?.logger
+function warn(req: PayloadRequest, reason: WarnReason, message: string, origin?: string): void {
+  const logger = (
+    req as {
+      payload?: { logger?: { debug?: (message: string) => void; warn?: (message: string) => void } }
+    }
+  ).payload?.logger
 
-  if (warnedReasons.has(reason)) {
-    return
+  // Every occurrence stays visible at debug level.
+  if (typeof logger?.debug === 'function') {
+    logger.debug(message)
   }
 
-  warnedReasons.add(reason)
+  if (origin === undefined) {
+    if (warnedReasons.has(reason)) {
+      return
+    }
+
+    warnedReasons.add(reason)
+  } else {
+    const key = sanitizeOrigin(origin)
+
+    if (warnedOrigins.has(key) || warnedOrigins.size >= MAX_WARNED_ORIGINS) {
+      return
+    }
+
+    warnedOrigins.add(key)
+  }
 
   if (typeof logger?.warn === 'function') {
     logger.warn(message)
@@ -198,8 +236,9 @@ export function findRpIDOriginMismatches(
 }
 
 /**
- * Resets the warn-once cache. Test helper only.
+ * Resets the warning dedupe state. Test helper only.
  */
 export function resetWebAuthnWarnings(): void {
   warnedReasons.clear()
+  warnedOrigins.clear()
 }
