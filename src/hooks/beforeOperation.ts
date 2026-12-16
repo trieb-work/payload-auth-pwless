@@ -1,4 +1,4 @@
-import type { CollectionBeforeOperationHook, PayloadRequest } from 'payload'
+import type { CollectionBeforeOperationHook, CollectionSlug, PayloadRequest } from 'payload'
 
 import { APIError, AuthenticationError, Forbidden } from 'payload'
 
@@ -40,7 +40,10 @@ export function createBeforeOperationGuard(
   return async ({ args, operation, req }) => {
     switch (operation) {
       case 'create':
-        if (!options.passwordLogin.enabled && isFirstRegisterRequest(req, options)) {
+        if (
+          !options.passwordLogin.enabled &&
+          (isFirstRegisterRequest(req, options) || (await isGraphQLFirstUserCreate(req, options)))
+        ) {
           throw new Forbidden(req.t)
         }
         return
@@ -87,6 +90,46 @@ function isFirstRegisterRequest(req: PayloadRequest, options: ResolvedAuthPlugin
   } catch {
     return false
   }
+}
+
+/**
+ * Payload's GraphQL `registerFirstUser<Users>` mutation does not go through the
+ * REST `first-register` route: it posts to the GraphQL endpoint and runs the
+ * same operation (an anonymous `create` of the first user). On a database
+ * without transactions the account would survive the rejected follow-up login,
+ * so refuse the create itself.
+ *
+ * Only an anonymous create on the GraphQL endpoint of an empty users
+ * collection is matched. The plugin's own flows (magic link, OAuth) never run
+ * through GraphQL, and a signed-in user creating accounts is unaffected.
+ */
+async function isGraphQLFirstUserCreate(
+  req: PayloadRequest,
+  options: ResolvedAuthPluginOptions,
+): Promise<boolean> {
+  if (req.user) {
+    return false
+  }
+
+  try {
+    const routes = req.payload.config?.routes
+    const graphQLPath = `${routes?.api ?? '/api'}${routes?.graphQL ?? '/graphql'}`
+    const pathname = new URL(req.url ?? '', 'http://localhost').pathname
+
+    if (pathname !== graphQLPath) {
+      return false
+    }
+  } catch {
+    return false
+  }
+
+  const { totalDocs } = await req.payload.count({
+    collection: options.usersSlug as CollectionSlug,
+    overrideAccess: true,
+    req,
+  })
+
+  return totalDocs === 0
 }
 
 async function enforcePasswordResetLimits(args: {
