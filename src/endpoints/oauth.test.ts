@@ -272,13 +272,58 @@ describe('createOAuthEndpoints', () => {
       }
     })
 
-    it('still expires the state cookie once the state was seen and rejected', async () => {
-      const handler = createOAuthEndpoints(mockOptions)[1].handler
-      const response = await handler(
+    it('keeps the state cookie on every rejection before the nonce matched', async () => {
+      const endpoints = createOAuthEndpoints(mockOptions)
+      const handler = endpoints[1].handler
+
+      // Garbage state: verification throws.
+      const garbage = await handler(
         makeReq('http://localhost:3006/api/auth/oauth/google/callback?code=x&state=garbage'),
       )
+      expect(garbage.headers.get('Location')).toContain('error=invalid_state')
+      expect(garbage.headers.getSetCookie()).toEqual([])
 
-      expect(response.headers.get('Location')).toContain('error=invalid_state')
+      // Validly signed state from an attacker's own authorize call: the nonce
+      // does not match the victim's cookie.
+      const attacker = await endpoints[0].handler(
+        makeReq('http://localhost:3006/api/auth/oauth/google'),
+      )
+      const state = new URL(attacker.headers.get('Location')!).searchParams.get('state')!
+      const callback = `http://localhost:3006/api/auth/oauth/google/callback?code=x&state=${encodeURIComponent(state)}`
+
+      const noCookie = await handler(makeReq(callback))
+      expect(noCookie.headers.get('Location')).toContain('error=invalid_state')
+      expect(noCookie.headers.getSetCookie()).toEqual([])
+
+      const wrongNonce = await handler(
+        makeReq(callback, { headers: { cookie: 'payload-auth-oauth-state=other' } }),
+      )
+      expect(wrongNonce.headers.get('Location')).toContain('error=invalid_state')
+      expect(wrongNonce.headers.getSetCookie()).toEqual([])
+
+      // Provider mismatch.
+      const mismatch = makeReq(callback)
+      mismatch.routeParams = { provider: 'github' }
+      const github = await handler(mismatch)
+      expect(github.headers.getSetCookie()).toEqual([])
+    })
+
+    it('expires the state cookie once the nonce matched and a later step fails', async () => {
+      const endpoints = createOAuthEndpoints(mockOptions)
+      const initiate = await endpoints[0].handler(
+        makeReq('http://localhost:3006/api/auth/oauth/google'),
+      )
+      const state = new URL(initiate.headers.get('Location')!).searchParams.get('state')!
+      vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: false, status: 400 }))
+
+      const response = await endpoints[1].handler(
+        makeReq(
+          `http://localhost:3006/api/auth/oauth/google/callback?code=x&state=${encodeURIComponent(state)}`,
+          { headers: { cookie: nonceCookieHeader(initiate) } },
+        ),
+      )
+
+      expect(response.headers.get('Location')).toContain('error=oauth_failed')
       expect(
         response.headers.getSetCookie().some((c) => c.startsWith('payload-auth-oauth-state=;')),
       ).toBe(true)
