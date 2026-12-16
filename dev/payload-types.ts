@@ -245,6 +245,8 @@ export interface WebauthnCredential {
     | number
     | boolean
     | null;
+  deviceType?: string | null;
+  backedUp?: boolean | null;
   /**
    * User-assigned name for this device/passkey
    */
@@ -476,6 +478,8 @@ export interface WebauthnCredentialsSelect<T extends boolean = true> {
   publicKey?: T;
   counter?: T;
   transports?: T;
+  deviceType?: T;
+  backedUp?: T;
   deviceName?: T;
   lastUsedAt?: T;
   updatedAt?: T;

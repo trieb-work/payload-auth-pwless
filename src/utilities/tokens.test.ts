@@ -3,10 +3,8 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 
 import {
   hashToken,
-  signChallengeToken,
   signMagicLinkToken,
   signOAuthState,
-  verifyChallengeToken,
   verifyMagicLinkToken,
   verifyOAuthState,
 } from './tokens'
@@ -142,23 +140,5 @@ describe('OAuth state tokens', () => {
     const state = await signOAuthState({ provider: 'google', returnUrl: '/admin' })
 
     await expect(jwtVerify(state, new TextEncoder().encode(RAW_SECRET))).rejects.toThrow()
-  })
-})
-
-describe('challenge tokens (0.2.0 passkey flow, until the passkey layer)', () => {
-  it('round-trips a challenge with and without a user id', async () => {
-    const withUser = await verifyChallengeToken(await signChallengeToken('challenge-abc', 'user-1'))
-    const without = await verifyChallengeToken(await signChallengeToken('challenge-def'))
-
-    expect(withUser).toEqual({ challenge: 'challenge-abc', userId: 'user-1' })
-    expect(without.challenge).toBe('challenge-def')
-    expect(without.userId).toBeUndefined()
-  })
-
-  it('is not interchangeable with a magic link token', async () => {
-    const magic = await signMagicLinkToken({ email: 'alex@example.com' })
-
-    await expect(verifyChallengeToken(magic)).rejects.toThrow()
-    await expect(verifyMagicLinkToken(await signChallengeToken('challenge-abc'))).rejects.toThrow()
   })
 })

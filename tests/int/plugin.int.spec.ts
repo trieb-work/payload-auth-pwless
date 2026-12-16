@@ -178,6 +178,32 @@ describe('a session is only issued for an allowed user (real MongoDB)', () => {
   })
 })
 
+describe('internal collections are closed to the REST API', () => {
+  it('refuses to create a webauthn credential through the generic API', async () => {
+    await expect(
+      payload.create({
+        collection: 'webauthn-credentials',
+        data: {
+          credentialID: 'attacker-credential',
+          publicKey: 'attacker-key',
+          user: '000000000000000000000000',
+        },
+        overrideAccess: false,
+      }),
+    ).rejects.toThrow()
+  })
+
+  it('refuses to read webauthn credentials or magic link tokens', async () => {
+    await expect(
+      payload.find({ collection: 'webauthn-credentials', overrideAccess: false }),
+    ).rejects.toThrow()
+
+    await expect(
+      payload.find({ collection: 'magic-link-tokens', overrideAccess: false }),
+    ).rejects.toThrow()
+  })
+})
+
 describe('magic link login against a real Payload + MongoDB', () => {
   it('logs an allowed user in with a Payload-native session', async () => {
     resetSentEmails()
