@@ -1233,7 +1233,7 @@ export function resolveOptions(opts: PayloadAuthPluginConfig = {}): ResolvedAuth
   const contexts = opts.contexts ?? {}
   const contextNames = Object.keys(contexts)
 
-  const enableOAuth = opts.enableOAuth ?? true
+  const enableOAuth = opts.enableOAuth ?? false
   const enableWebAuthn = opts.enableWebAuthn ?? true
   const defaultContext = opts.defaultContext ?? contextNames[0]
 
@@ -1293,7 +1293,7 @@ export function resolveOptions(opts: PayloadAuthPluginConfig = {}): ResolvedAuth
     enableWebAuthn,
     magicLink: {
       allowUser: opts.magicLink?.allowUser,
-      autoCreateUsers: opts.magicLink?.autoCreateUsers ?? true,
+      autoCreateUsers: opts.magicLink?.autoCreateUsers ?? false,
       getLoginPath: opts.magicLink?.getLoginPath,
       minResponseMs: opts.magicLink?.minResponseMs ?? DEFAULT_MAGIC_LINK_MIN_RESPONSE_MS,
     },

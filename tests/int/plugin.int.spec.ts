@@ -1,7 +1,7 @@
 import type { Payload, PayloadRequest } from 'payload'
 
 import { getPayload } from 'payload'
-import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 
 import config from '../../dev/payload.config'
 import { createMagicLinkEndpoints } from '../../src/endpoints/magic-link'
@@ -38,13 +38,14 @@ describe('authPlugin against a real Payload + Mongo instance', () => {
   it('extends the users collection with plugin fields', () => {
     const users = payload.config.collections.find((c) => c.slug === 'users')
     const fieldNames = (users?.fields || []).map((f) => ('name' in f ? f.name : undefined))
-    expect(fieldNames).toEqual(
-      expect.arrayContaining(['applicationContext', 'socialAccounts', 'lastLoginAt']),
-    )
+    expect(fieldNames).toEqual(expect.arrayContaining(['applicationContext', 'lastLoginAt']))
+    // The `socialAccounts` field only exists when OAuth is enabled, which is
+    // off by default.
+    expect(fieldNames).not.toContain('socialAccounts')
   })
 
   it('auto-creates a user on first magic-link request and persists it', async () => {
-    const options = resolveOptions({ contexts: { app: {} } })
+    const options = resolveOptions({ contexts: { app: {} }, magicLink: { autoCreateUsers: true } })
     const endpoints = createMagicLinkEndpoints(options)
     const requestEndpoint = endpoints.find((e) => e.path === '/auth/magic-link/request')!
 
@@ -146,5 +147,46 @@ describe('cleanupExpiredAuthRecords against real MongoDB', () => {
     expect(second.rateLimits).toBe(expiredBefore + 7 - 3)
     expect(await countExpired('auth-rate-limits')).toBe(0)
     expect(await countAll('auth-rate-limits')).toBe(allBefore - expiredBefore + 3)
+  })
+})
+
+describe('session revocation hook against a real payload.update', () => {
+  // Drives the real `afterChange` chain, so it proves Payload hands the hook
+  // `operation`, `previousDoc` and `data` in the shape the hook relies on.
+  async function updateAndCountRevocations(
+    email: string,
+    data: Record<string, unknown>,
+  ): Promise<number> {
+    const created = await asLoosePayload(payload).create({
+      collection: 'users',
+      data: { email, password: 'a-long-random-password-for-tests' },
+      overrideAccess: true,
+    })
+
+    const info = vi.spyOn(payload.logger, 'info')
+
+    try {
+      await payload.update({ id: created.id, collection: 'users', data, overrideAccess: true })
+
+      return info.mock.calls.filter(([, message]) =>
+        String(message).includes('all sessions revoked'),
+      ).length
+    } finally {
+      info.mockRestore()
+    }
+  }
+
+  it('revokes the sessions when the email changes', async () => {
+    expect(
+      await updateAndCountRevocations('revoke-email@example.com', {
+        email: 'revoke-email-changed@example.com',
+      }),
+    ).toBe(1)
+  })
+
+  it('leaves the sessions alone when only an untracked field changes', async () => {
+    expect(
+      await updateAndCountRevocations('revoke-untracked@example.com', { name: 'Renamed' }),
+    ).toBe(0)
   })
 })

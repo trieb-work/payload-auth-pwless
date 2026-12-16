@@ -42,6 +42,8 @@ export async function createChallenge(args: {
       expiresAt,
       ...(userId === undefined ? {} : { user: userId }),
     },
+    // The challenge collection denies all access; the plugin is the only writer.
+    overrideAccess: true,
     req,
   })
 

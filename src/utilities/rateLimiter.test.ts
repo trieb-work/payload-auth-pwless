@@ -175,7 +175,7 @@ describe('consumeRateLimit (disabled)', () => {
 
     // No database write for a limit that is not enforced.
     expect(payload.db as unknown).toBeDefined()
-    const counters = await payload.find({ collection: COLLECTION })
+    const counters = await payload.find({ collection: COLLECTION, overrideAccess: true })
     expect(counters.docs).toHaveLength(0)
   })
 })
@@ -234,5 +234,63 @@ describe('consumeRateLimit (adapter-independent fallback)', () => {
     })
 
     expect(blocked.allowed).toBe(false)
+  })
+})
+
+describe('consumeRateLimit (bounded in-memory fallback)', () => {
+  function brokenPayload(): MockPayload {
+    const payload = makePayload()
+    payload.db.connection.db.collection = () => ({
+      findOneAndUpdate: async () => {
+        throw new Error('store down')
+      },
+    })
+    return payload
+  }
+
+  it('evicts the oldest windows instead of growing without bound', async () => {
+    const payload = brokenPayload()
+    const consume = (identifier: string) =>
+      consumeRateLimit({
+        collection: COLLECTION,
+        identifier,
+        max: 1,
+        payload: payload as never,
+        windowSeconds: 900,
+      })
+
+    expect((await consume('bound:first')).allowed).toBe(true)
+    expect((await consume('bound:first')).allowed).toBe(false)
+
+    // A flood of distinct subjects, all inside their window. The map is capped
+    // at 5000 entries, so the oldest one (`bound:first`) has to make room.
+    for (let index = 0; index < 5100; index += 1) {
+      await consume(`bound:spray:${index}`)
+    }
+
+    // Its budget was dropped with it, so it is counted from scratch again.
+    expect((await consume('bound:first')).allowed).toBe(true)
+    // A recent subject is still limited.
+    expect((await consume('bound:spray:5099')).allowed).toBe(false)
+  })
+})
+
+describe('consumeRateLimit (collection that denies request-level access)', () => {
+  it('persists counters through the Local API with overrideAccess', async () => {
+    const { payload, store } = createMockPayload({ dbName: 'mock' })
+
+    for (let i = 0; i < 4; i += 1) {
+      await consumeRateLimit({
+        collection: COLLECTION,
+        identifier: 'locked:subject',
+        max: 3,
+        payload: payload as never,
+        windowSeconds: 900,
+      })
+    }
+
+    // A swallowed Forbidden would leave no counter and never block anybody.
+    expect(store[COLLECTION]).toHaveLength(1)
+    expect(store[COLLECTION][0].count).toBe(4)
   })
 })

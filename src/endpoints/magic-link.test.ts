@@ -118,8 +118,13 @@ describe('createMagicLinkEndpoints', () => {
       expect(body.success).toBe(true)
     })
 
-    it('auto-create: creates a new user when autoCreateUsers is enabled (default) and none exists', async () => {
-      const endpoints = createMagicLinkEndpoints(mockOptions)
+    it('auto-create: creates a new user when autoCreateUsers is enabled and none exists', async () => {
+      const endpoints = createMagicLinkEndpoints(
+        resolveOptions({
+          magicLink: { autoCreateUsers: true },
+          serverURL: 'http://localhost:3006',
+        }),
+      )
       const handler = endpoints[0].handler
 
       const mockCreate = vi.fn().mockResolvedValue({ id: 'new-user', email: 'newuser@example.com' })

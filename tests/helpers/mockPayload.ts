@@ -80,6 +80,13 @@ export interface CreateMockPayloadArgs {
    */
   dbName?: string
   /**
+   * Additional collections whose Local API calls are rejected with `Forbidden`
+   * unless they pass `overrideAccess: true` (or a `user`), like a real
+   * collection whose access functions deny the call. Use `['users']` to model
+   * an app whose `users` access rules are restrictive.
+   */
+  lockedCollections?: string[]
+  /**
    * Auth configuration returned as `users.auth` — the native session helper
    * reads `tokenExpiration`, `useSessions`, … from it.
    */
@@ -177,7 +184,21 @@ export function createMockPayload(args: CreateMockPayloadArgs = {}): {
   payload: MockPayload
   store: MockStore
 } {
-  const { dbName = 'mongoose', usersAuth, usersSlug = 'users' } = args
+  const { dbName = 'mongoose', lockedCollections = [], usersAuth, usersSlug = 'users' } = args
+
+  // The plugin's internal collections deny every request-level access
+  // (`() => false`), so the plugin must pass `overrideAccess: true` itself.
+  const locked = new Set([
+    'auth-rate-limits',
+    'magic-link-tokens',
+    'webauthn-challenges',
+    ...lockedCollections,
+  ])
+  const assertAccess = (name: string, callArgs: Record<string, unknown>): void => {
+    if (locked.has(name) && callArgs.overrideAccess !== true && !callArgs.user) {
+      throw new Error(`Forbidden: access to "${name}" denied (overrideAccess missing)`)
+    }
+  }
 
   const store: MockStore = {
     'auth-rate-limits': [],
@@ -243,11 +264,13 @@ export function createMockPayload(args: CreateMockPayloadArgs = {}): {
     count: async (countArgs: Record<string, unknown>): Promise<{ totalDocs: number }> => {
       const name = String((countArgs as { collection: string }).collection)
       const where = (countArgs as { where?: MockWhere }).where
+      assertAccess(name, countArgs)
       return { totalDocs: findDocs(name, where).length }
     },
     create: async (createArgs: Record<string, unknown>): Promise<MockDoc> => {
       const name = String((createArgs as { collection: string }).collection)
       const data = (createArgs as { data?: Record<string, unknown> }).data ?? {}
+      assertAccess(name, createArgs)
 
       // Enforce unique constraints the plugin relies on.
       if (name === 'magic-link-tokens' && data.tokenHash) {
@@ -328,6 +351,7 @@ export function createMockPayload(args: CreateMockPayloadArgs = {}): {
       const name = String((deleteArgs as { collection: string }).collection)
       const id = (deleteArgs as { id?: number | string }).id
       const where = (deleteArgs as { where?: MockWhere }).where
+      assertAccess(name, deleteArgs)
       const docs = collection(name)
 
       const removed = docs.filter((doc) =>
@@ -344,6 +368,7 @@ export function createMockPayload(args: CreateMockPayloadArgs = {}): {
       const name = String((findArgs as { collection: string }).collection)
       const where = (findArgs as { where?: MockWhere }).where
       const limit = (findArgs as { limit?: number }).limit
+      assertAccess(name, findArgs)
       const matched = findDocs(name, where)
       const docs = limit && limit > 0 ? matched.slice(0, limit) : matched
       return { docs, totalDocs: matched.length }
@@ -351,6 +376,7 @@ export function createMockPayload(args: CreateMockPayloadArgs = {}): {
     findByID: async (findArgs: Record<string, unknown>): Promise<MockDoc> => {
       const name = String((findArgs as { collection: string }).collection)
       const id = (findArgs as { id: number | string }).id
+      assertAccess(name, findArgs)
       const doc = collection(name).find((entry) => String(entry.id) === String(id))
 
       if (!doc) {
@@ -370,6 +396,7 @@ export function createMockPayload(args: CreateMockPayloadArgs = {}): {
       const id = (updateArgs as { id?: number | string }).id
       const where = (updateArgs as { where?: MockWhere }).where
       const data = (updateArgs as { data?: Record<string, unknown> }).data ?? {}
+      assertAccess(name, updateArgs)
 
       const doc =
         id !== undefined ?
