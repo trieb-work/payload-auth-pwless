@@ -38,6 +38,7 @@ export function getClientIp(
 ): string | undefined {
   const headers = options.headers ?? DEFAULT_CLIENT_IP_HEADERS
   const forwardedForIndex = options.forwardedForIndex ?? 'last'
+  const forwardedFor = 'x-forwarded-for'
 
   for (const header of headers) {
     const raw = req.headers?.get?.(header)
@@ -47,7 +48,7 @@ export function getClientIp(
     }
 
     const value =
-      header === 'x-forwarded-for' ?
+      header.toLowerCase() === forwardedFor ?
         forwardedForIndex === 'first' ?
           raw.split(',')[0]
         : raw.split(',').at(-1)
@@ -56,11 +57,17 @@ export function getClientIp(
     const first = value?.trim()
 
     if (first && isPlausibleIp(first)) {
-      return first
+      // Drop an IPv4 `:port` so a rotating source port cannot select a fresh
+      // rate limit bucket.
+      return stripIpv4Port(first)
     }
   }
 
   return undefined
+}
+
+function stripIpv4Port(value: string): string {
+  return /^\d{1,3}(?:\.\d{1,3}){3}:\d{1,5}$/.test(value) ? value.split(':')[0] : value
 }
 
 /**
