@@ -32,6 +32,28 @@ async function issue(
   })
 }
 
+describe('issuePayloadSession (email verification)', () => {
+  // Payload stores the flag as the hidden `_verified` field and its own login
+  // reads it from the raw `db.findOne` document (`user._verified === false`).
+  it('refuses an unverified user when the collection requires verification', async () => {
+    const { payload, req, store } = setup({ verify: true })
+    store.users[0]._verified = false
+
+    await expect(issue(payload, req)).rejects.toThrow('User email is not verified')
+    expect(store.users[0].sessions).toBeUndefined()
+  })
+
+  it('accepts a verified user, and ignores the flag when verification is off', async () => {
+    const verified = setup({ verify: true })
+    verified.store.users[0]._verified = true
+    await expect(issue(verified.payload, verified.req)).resolves.toBeDefined()
+
+    const notRequired = setup()
+    notRequired.store.users[0]._verified = false
+    await expect(issue(notRequired.payload, notRequired.req)).resolves.toBeDefined()
+  })
+})
+
 describe('issuePayloadSession', () => {
   it('signs the token with payload.secret, exactly like a native login', async () => {
     const { payload, req } = setup()

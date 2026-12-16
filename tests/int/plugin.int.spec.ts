@@ -195,9 +195,9 @@ describe('magic link login against a real Payload + MongoDB', () => {
 
     const email1 = findLastEmailTo(email)
     expect(email1).toBeDefined()
-    expect(email1!.subject).toContain('login link')
+    expect(email1?.subject).toContain('login link')
 
-    const token = readTokenFromEmail(email1!.html)
+    const token = readTokenFromEmail(email1?.html)
 
     // Hashed at rest: the raw token is nowhere in the database.
     const stored = await payload.find({
@@ -447,7 +447,7 @@ describe('access rules against a real Payload + MongoDB', () => {
 
     const verify = handlerFor('/auth/magic-link/verify', relationshipOptions)
     const verifyResponse = await verify(
-      makeRequestFrom({ token: readTokenFromEmail(sent!.html) }, '10.77.1.5'),
+      makeRequestFrom({ token: readTokenFromEmail(sent?.html) }, '10.77.1.5'),
     )
 
     // The relationship role made it through both the request and the verify
@@ -551,7 +551,7 @@ describe('access rules against a real Payload + MongoDB', () => {
     const request = handlerFor('/auth/magic-link/request', openOptions)
     await request(makeRequestFrom({ email }, '10.77.0.6'))
 
-    const token = readTokenFromEmail(findLastEmailTo(email)!.html)
+    const token = readTokenFromEmail(findLastEmailTo(email)?.html)
 
     await payload.update({
       id: userId,
@@ -581,7 +581,7 @@ describe('access rules against a real Payload + MongoDB', () => {
 
     const request = handlerFor('/auth/magic-link/request', limited)
     await request(makeRequestFrom({ email }, '10.77.0.8'))
-    const token = readTokenFromEmail(findLastEmailTo(email)!.html)
+    const token = readTokenFromEmail(findLastEmailTo(email)?.html)
 
     const storedBefore = await payload.find({
       collection: 'magic-link-tokens',
@@ -623,7 +623,7 @@ describe('access rules against a real Payload + MongoDB', () => {
     await request(makeRequestFrom({ email }, '10.77.1.2'))
     const verify = handlerFor('/auth/magic-link/verify', options)
     const verifyResponse = await verify(
-      makeRequestFrom({ token: readTokenFromEmail(findLastEmailTo(email)!.html) }, '10.77.1.3'),
+      makeRequestFrom({ token: readTokenFromEmail(findLastEmailTo(email)?.html) }, '10.77.1.3'),
     )
     expect(verifyResponse.status).toBe(200)
 
@@ -707,7 +707,7 @@ describe('an expired magic link is never revived (real MongoDB)', () => {
       createMagicLinkEndpoints(limited).find((entry) => entry.path === path)!.handler
 
     await handler('/auth/magic-link/request')(makeRequestFrom({ email }, '10.78.0.1'))
-    const token = readTokenFromEmail(findLastEmailTo(email)!.html)
+    const token = readTokenFromEmail(findLastEmailTo(email)?.html)
 
     // The MongoDB TTL monitor only runs about once a minute, so an expired
     // record can still be around when the next request arrives.
@@ -743,7 +743,7 @@ describe("Payload's native refresh enforces the access rules (real MongoDB)", ()
 
     await handler('/auth/magic-link/request')(makeRequestFrom({ email }, `${ipBase}.1`))
     const verify = await handler('/auth/magic-link/verify')(
-      makeRequestFrom({ token: readTokenFromEmail(findLastEmailTo(email)!.html) }, `${ipBase}.2`),
+      makeRequestFrom({ token: readTokenFromEmail(findLastEmailTo(email)?.html) }, `${ipBase}.2`),
     )
     expect(verify.status).toBe(200)
 
