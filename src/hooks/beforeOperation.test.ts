@@ -183,6 +183,23 @@ describe('beforeOperation guard: password endpoints', () => {
     ).rejects.toMatchObject({ status: 403 })
   })
 
+  it('rejects the GraphQL registerFirstUser mutation on an empty users collection', async () => {
+    const h = harness()
+    h.store.users.length = 0
+
+    await expect(
+      run(disabled, 'create', resetRequest(h, '10.0.0.1', 'http://localhost:3006/api/graphql')),
+    ).rejects.toMatchObject({ status: 403 })
+  })
+
+  it('lets an anonymous GraphQL create through once a user exists', async () => {
+    const h = harness()
+
+    await expect(
+      run(disabled, 'create', resetRequest(h, '10.0.0.1', 'http://localhost:3006/api/graphql')),
+    ).resolves.toBeUndefined()
+  })
+
   it('does not touch an ordinary document create', async () => {
     const h = harness()
 

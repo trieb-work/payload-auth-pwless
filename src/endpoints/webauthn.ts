@@ -1,5 +1,5 @@
 import type { AuthenticationResponseJSON, RegistrationResponseJSON } from '@simplewebauthn/server'
-import type { Endpoint, PayloadRequest } from 'payload'
+import type { Endpoint, Payload, PayloadRequest } from 'payload'
 
 import {
   generateAuthenticationOptions,
@@ -105,6 +105,33 @@ async function canManageCredentialsForUser(
   }
 
   return false
+}
+
+/**
+ * Loads a credential by id. Payload's `findByID` throws a 404 `NotFound` for an
+ * unknown id; that is mapped to `null` so the handlers can answer `404` instead
+ * of falling into their generic `500` path.
+ */
+async function findCredentialById(
+  payload: Payload,
+  webauthnSlug: string,
+  id: string,
+): Promise<CredentialDoc | null> {
+  try {
+    const doc = await asLoosePayload(payload).findByID({
+      id,
+      collection: webauthnSlug,
+      depth: 0,
+    })
+
+    return (doc as CredentialDoc | null) ?? null
+  } catch (error) {
+    if ((error as { status?: number } | null)?.status === 404) {
+      return null
+    }
+
+    throw error
+  }
 }
 
 /**
@@ -588,11 +615,11 @@ export function createWebAuthnEndpoints(
         }
 
         try {
-          const existing = (await asLoosePayload(payload).findByID({
-            id: id as string,
-            collection: webauthnSlug,
-            depth: 0,
-          })) as CredentialDoc
+          const existing = await findCredentialById(payload, webauthnSlug, id as string)
+
+          if (!existing) {
+            return authJson({ error: 'Credential not found' }, { status: 404 })
+          }
 
           const ownerId =
             typeof existing.user === 'object' && existing.user !== null ?
@@ -643,11 +670,11 @@ export function createWebAuthnEndpoints(
         }
 
         try {
-          const existing = (await asLoosePayload(payload).findByID({
-            id: id as string,
-            collection: webauthnSlug,
-            depth: 0,
-          })) as CredentialDoc
+          const existing = await findCredentialById(payload, webauthnSlug, id as string)
+
+          if (!existing) {
+            return authJson({ error: 'Credential not found' }, { status: 404 })
+          }
 
           const ownerId =
             typeof existing.user === 'object' && existing.user !== null ?

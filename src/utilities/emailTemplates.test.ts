@@ -195,6 +195,30 @@ describe('email text overrides', () => {
     expect(email.html).toContain('Jetzt anmelden')
   })
 
+  it('lets a per-language subject and translate replace a static email.subject', async () => {
+    const options = resolveOptions({
+      email: {
+        messages: { de: { subject: 'Eigener Betreff' } },
+        subject: 'Static subject',
+        translate: ({ defaultText, key, language }) =>
+          key === 'subject' && language === 'fr' ? `${defaultText} (fr)` : undefined,
+      },
+      rpName: 'Example Inc.',
+      serverURL: 'https://example.com',
+    })
+    const base = { email: 'a@example.com', url: 'https://example.com/x' }
+
+    expect((await buildMagicLinkEmail(options, { ...base, language: 'de' })).subject).toBe(
+      'Eigener Betreff',
+    )
+    expect((await buildMagicLinkEmail(options, { ...base, language: 'en' })).subject).toBe(
+      'Static subject',
+    )
+    expect((await buildMagicLinkEmail(options, { ...base, language: 'fr' })).subject).toBe(
+      'Static subject (fr)',
+    )
+  })
+
   it('adds a language the plugin does not ship, elsewhere falling back to English', async () => {
     const options = resolveOptions({
       email: { messages: { fr: { subject: 'Votre lien de connexion' } } },
